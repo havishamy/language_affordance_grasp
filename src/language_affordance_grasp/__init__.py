@@ -1,4 +1,1 @@
-"""Language-conditioned affordance projection and GraspNet orchestration."""
-
-__version__ = "0.1.0"
-
+"""Qwen, SAM2 and SAM3D experiment pipeline."""

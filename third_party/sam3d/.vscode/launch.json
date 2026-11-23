@@ -1,0 +1,62 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug Glass Pose Notable GraspNet",
+      "type": "python",
+      "request": "launch",
+      "program": "${workspaceFolder}/recover_glass_pose_notable_graspnet.py",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "python": "/home/dsj/miniconda3/envs/sam3d-objects/bin/python",
+      "env": {
+        "LIDRA_SKIP_INIT": "true",
+        "MPLCONFIGDIR": "${workspaceFolder}/.tmp/matplotlib",
+        "CUDA_VISIBLE_DEVICES": "1"
+      },
+      "args": [
+        "--rgb",
+        "${workspaceFolder}/fit_case5/rgb.png",
+        "--depth",
+        "${workspaceFolder}/fit_case5/depth.png",
+        "--mask",
+        "${workspaceFolder}/fit_case5/mask.png",
+        "--intrinsics-json",
+        "${workspaceFolder}/fit_case5/intrinsics.json",
+        "--table-mask",
+        "${workspaceFolder}/fit_case5/table_mask.png",
+        "--output-dir",
+        "${workspaceFolder}/fit_case5/debug_iter_vscode",
+        "--sam3d-config",
+        "${workspaceFolder}/checkpoints/hf/pipeline.yaml",
+        "--depth-scale",
+        "0.001",
+        "--device",
+        "cuda",
+        "--seed",
+        "42",
+        "--render-min-size",
+        "640",
+        "--optimize-steps",
+        "120",
+        "--lr-scale",
+        "5e-4",
+        "--lr-yaw",
+        "2e-3",
+        "--lr-tilt",
+        "5e-4",
+        "--lr-shift",
+        "1e-3",
+        "--lr-lift",
+        "5e-4",
+        "--early-stop-patience",
+        "40",
+        "--early-stop-min-delta",
+        "1e-4",
+        "--log-every-n-steps",
+        "1"
+      ]
+    }
+  ]
+}

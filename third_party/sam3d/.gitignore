@@ -1,0 +1,9 @@
+__pycache__
+checkpoints/
+fig_case/
+fit_case2/
+fit_case3/
+fit_case*/
+notebook/images/
+doc/*.png
+doc/*.gif

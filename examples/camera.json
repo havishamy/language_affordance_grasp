@@ -1,0 +1,9 @@
+{
+  "width": 640,
+  "height": 480,
+  "fx": 600,
+  "fy": 600,
+  "cx": 320,
+  "cy": 240,
+  "depth_scale_m_per_unit": 0.001
+}

@@ -1,0 +1,29 @@
+{
+  "T_world_ee": [
+    [
+      1,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      1,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      1,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      1
+    ]
+  ],
+  "note": "Schema example only; replace with the actual capture-time end-effector pose"
+}

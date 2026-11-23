@@ -8,7 +8,7 @@ import numpy as np
 import trimesh
 from PIL import Image
 
-from language_affordance_grasp.config import write_json
+from language_affordance_grasp.utils import write_json
 
 
 @dataclass
@@ -40,7 +40,9 @@ def load_intrinsics(path: str | Path) -> np.ndarray:
         fy = float(data.get("fy", fx))
         cx = float(data["cx"])
         cy = float(data["cy"])
-        intrinsics = np.asarray([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
+        intrinsics = np.asarray(
+            [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float32
+        )
     if intrinsics.shape != (3, 3):
         raise ValueError(f"Expected 3x3 intrinsics, got {intrinsics.shape}")
     return intrinsics
@@ -74,7 +76,9 @@ def load_mesh(path: str | Path) -> trimesh.Trimesh:
     if isinstance(mesh_like, trimesh.Scene):
         if not mesh_like.geometry:
             raise ValueError(f"No geometry found in {path}")
-        mesh = trimesh.util.concatenate(tuple(geom.copy() for geom in mesh_like.geometry.values()))
+        mesh = trimesh.util.concatenate(
+            tuple(geom.copy() for geom in mesh_like.geometry.values())
+        )
     elif isinstance(mesh_like, trimesh.Trimesh):
         mesh = mesh_like.copy()
     else:
@@ -104,7 +108,12 @@ def bilinear_sample(image: np.ndarray, uv: np.ndarray) -> np.ndarray:
     wb = (x - x0) * (y1 - y)
     wc = (x1 - x) * (y - y0)
     wd = (x - x0) * (y - y0)
-    return (wa * image[y0, x0] + wb * image[y0, x1] + wc * image[y1, x0] + wd * image[y1, x1]).astype(np.float32)
+    return (
+        wa * image[y0, x0]
+        + wb * image[y0, x1]
+        + wc * image[y1, x0]
+        + wd * image[y1, x1]
+    ).astype(np.float32)
 
 
 def visible_facing_mask(points: np.ndarray, normals: np.ndarray) -> np.ndarray:
@@ -121,21 +130,32 @@ def heat_colors(scores: np.ndarray) -> np.ndarray:
     return np.stack([red, green, blue], axis=1) * 255.0
 
 
-def export_point_cloud(path: str | Path, points: np.ndarray, colors: np.ndarray | None = None) -> str | None:
+def export_point_cloud(
+    path: str | Path, points: np.ndarray, colors: np.ndarray | None = None
+) -> str | None:
     if len(points) == 0:
         return None
-    cloud = trimesh.points.PointCloud(points.astype(np.float32), colors=None if colors is None else colors.astype(np.uint8))
+    cloud = trimesh.points.PointCloud(
+        points.astype(np.float32),
+        colors=None if colors is None else colors.astype(np.uint8),
+    )
     cloud.export(str(path))
     return str(path)
 
 
-def compute_threshold(scores: np.ndarray, threshold_min: float, threshold_quantile: float) -> float:
+def compute_threshold(
+    scores: np.ndarray, threshold_min: float, threshold_quantile: float
+) -> float:
     if len(scores) == 0:
         return float(threshold_min)
-    return max(float(threshold_min), float(np.quantile(scores, float(threshold_quantile))))
+    return max(
+        float(threshold_min), float(np.quantile(scores, float(threshold_quantile)))
+    )
 
 
-def expand_active_region(points: np.ndarray, active: np.ndarray, radius: float) -> np.ndarray:
+def expand_active_region(
+    points: np.ndarray, active: np.ndarray, radius: float
+) -> np.ndarray:
     if radius <= 0.0 or not np.any(active) or len(points) == 0:
         return active
     active_points = points[active]
@@ -149,7 +169,9 @@ def expand_active_region(points: np.ndarray, active: np.ndarray, radius: float) 
         expanded = active.copy()
         for start in range(0, len(points), 512):
             chunk = points[start : start + 512]
-            distances = np.linalg.norm(chunk[:, None, :] - active_points[None, :, :], axis=2)
+            distances = np.linalg.norm(
+                chunk[:, None, :] - active_points[None, :, :], axis=2
+            )
             expanded[start : start + len(chunk)] |= distances.min(axis=1) <= radius
         return expanded
 
@@ -188,7 +210,11 @@ def project_affordance_to_mesh(
     points = points[inside]
     normals = normals[inside]
     uv = uv[inside]
-    scores = bilinear_sample(heatmap, uv) if len(points) else np.zeros((0,), dtype=np.float32)
+    scores = (
+        bilinear_sample(heatmap, uv)
+        if len(points)
+        else np.zeros((0,), dtype=np.float32)
+    )
 
     threshold = compute_threshold(scores, threshold_min, threshold_quantile)
     active = scores >= threshold
@@ -198,8 +224,14 @@ def project_affordance_to_mesh(
     active_scores = scores[active]
     active_uv = uv[active]
 
-    surface_path = export_point_cloud(output_path / "affordance_surface_camera.ply", points, heat_colors(scores))
-    region_path = export_point_cloud(output_path / "affordance_region_camera.ply", active_points, heat_colors(active_scores))
+    surface_path = export_point_cloud(
+        output_path / "affordance_surface_camera.ply", points, heat_colors(scores)
+    )
+    region_path = export_point_cloud(
+        output_path / "affordance_region_camera.ply",
+        active_points,
+        heat_colors(active_scores),
+    )
     region_npz_path = output_path / "affordance_region_camera.npz"
     np.savez_compressed(
         region_npz_path,
@@ -211,8 +243,12 @@ def project_affordance_to_mesh(
     )
 
     if len(active_points):
-        center = np.average(active_points, axis=0, weights=np.maximum(active_scores, 1e-4)).astype(np.float32)
-        bounds = np.stack([active_points.min(axis=0), active_points.max(axis=0)], axis=0).astype(np.float32)
+        center = np.average(
+            active_points, axis=0, weights=np.maximum(active_scores, 1e-4)
+        ).astype(np.float32)
+        bounds = np.stack(
+            [active_points.min(axis=0), active_points.max(axis=0)], axis=0
+        ).astype(np.float32)
         center_list = center.tolist()
         bounds_list = bounds.tolist()
     else:
