@@ -24,7 +24,12 @@ from language_affordance_grasp.validation import (
     SUPPORTED_OBJECTS,
     SUPPORTED_AFFORDANCES,
     validate_inputs,
+    parse_json_value,
+    validate_request_shape,
+    validate_minimum_dropper_size_ratio,
 )
+from language_affordance_grasp.instances import region_pairs, region_argument
+from language_affordance_grasp.table_reference import load_reference
 
 REGIONS = (
     ("wide_mouth_bottle", "stopper"),
@@ -59,6 +64,13 @@ def check_gpu(gpu, minimum_mb):
 
 
 def run(args):
+    objects = parse_json_value(args.requested_objects_json, "requested_objects")
+    regions = parse_json_value(
+        args.requested_affordance_regions_json, "requested_affordance_regions"
+    )
+    validate_request_shape(objects, regions)
+    validate_minimum_dropper_size_ratio(args.minimum_dropper_size_ratio)
+    parts = region_pairs(objects)
     config = resolved_runtime(args.config)
     root = Path(args.output_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -143,6 +155,8 @@ def run(args):
             config["models"]["sam2_repo"],
             "--sam-checkpoint",
             config["models"]["sam2"],
+            "--requested-objects-json",
+            json.dumps(objects),
         ]
         for key, env_name in [
             ("stopper", "LAG_STOPPER_INSTRUCTION"),
@@ -158,13 +172,13 @@ def run(args):
         if manual:
             existing = all(
                 (root / "00_segmentation" / obj / "mask.png").is_file()
-                for obj in SUPPORTED_OBJECTS
+                for obj in objects
             )
             command += ["--validate-masks-only" if existing else "--objects-only"]
         with stage("qwen_sam_perception"):
             execute(command)
         if not args.dry_run:
-            for obj in SUPPORTED_OBJECTS:
+            for obj in objects:
                 with stage("mask_validation", obj):
                     validate_mask(
                         root / "00_segmentation" / obj / "mask.png", args.rgb, obj, 100
@@ -172,7 +186,7 @@ def run(args):
             if manual:
                 from language_affordance_grasp.manual import manual_heatmap
 
-                for obj, region in REGIONS:
+                for obj, region in parts:
                     with stage("manual_affordance", obj, region):
                         manual_heatmap(
                             NS(
@@ -211,9 +225,21 @@ def run(args):
             config["models"]["pose_profile"],
             "--refinement-profile",
             os.environ.get("LAG_POSE_REFINEMENT_PROFILE", "selected"),
+            "--requested-objects-json",
+            json.dumps(objects),
         ]
         if args.table_mask:
             command += ["--table-mask", args.table_mask]
+        if args.table_plane_reference:
+            load_reference(args.table_plane_reference)
+            command += [
+                "--table-plane-reference",
+                args.table_plane_reference,
+                "--calibration",
+                args.calibration,
+                "--world-ee",
+                args.world_ee,
+            ]
         if os.environ.get("LAG_SAM3D_CACHED_MESH_DIR"):
             command += [
                 "--cached-mesh-dir",
@@ -223,7 +249,7 @@ def run(args):
             execute(command)
         if args.dry_run:
             return {"dry_run": True, "output_dir": str(root), "gpu": gpu}
-        for obj, region in REGIONS:
+        for obj, region in parts:
             with stage("affordance_projection", obj, region):
                 project_affordance_to_mesh(
                     heatmap_path=root
@@ -239,15 +265,14 @@ def run(args):
         from language_affordance_grasp.export import export_results
 
         fields = dict(vars(args), model_point_count=50000, max_region_points=4096)
-        for obj in SUPPORTED_OBJECTS:
+        for obj in objects:
             fields[obj + "_mask"] = str(root / "00_segmentation" / obj / "mask.png")
             fields[obj + "_mesh"] = str(
                 root / "02_sam3d" / obj / "optimized_mesh_camera.ply"
             )
             fields[obj + "_pose"] = str(root / "02_sam3d" / obj / "pose_result.json")
-        for name, (obj, region) in zip(
-            ("stopper", "body_grasp", "beaker_mouth", "bulb"), REGIONS
-        ):
+        for obj, region in parts:
+            name = region_argument(obj, region)
             fields[name + "_region"] = str(
                 root / "03_projection" / obj / region / "affordance_region_camera.npz"
             )
@@ -292,7 +317,9 @@ def parser():
     p.add_argument("--gpu")
     p.add_argument("--job-id", default="standalone")
     p.add_argument("--depth-scale", type=float, default=0.001)
+    p.add_argument("--minimum-dropper-size-ratio", type=float, default=1.10)
     p.add_argument("--table-mask", default="")
+    p.add_argument("--table-plane-reference", default=None)
     p.add_argument("--requested-objects-json", default=json.dumps(SUPPORTED_OBJECTS))
     p.add_argument(
         "--requested-affordance-regions-json", default=json.dumps(SUPPORTED_AFFORDANCES)

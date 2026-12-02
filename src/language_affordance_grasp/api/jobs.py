@@ -15,6 +15,8 @@ from .settings import ApiSettings
 from .contracts import validate_complex_result
 from .bundles import build_complex_bundle
 from language_affordance_grasp.utils import write_json, utc_now, tail_text
+from language_affordance_grasp.validation import ContractError
+from language_affordance_grasp.table_reference import load_reference, parse_reference
 
 Workflow = Literal["complex_demo"]
 
@@ -26,7 +28,7 @@ class PipelineJobError(RuntimeError):
 
 
 class JobManager:
-    """One worker queue for three-object reconstruction jobs."""
+    """One worker queue for explicitly requested three/four-object jobs."""
 
     def __init__(self, settings: ApiSettings):
         self.settings = settings
@@ -146,6 +148,10 @@ class JobManager:
                 result=None,
                 resumed_at=utc_now(),
             )
+            for scope in ("results", "all"):
+                (self.job_dir("complex_demo", job_id) / f"{scope}_bundle.zip").unlink(
+                    missing_ok=True
+                )
             self._persist("complex_demo", current)
             payload = json.loads(json.dumps(current))
         self._queue.put(("complex_demo", job_id))
@@ -274,7 +280,26 @@ class JobManager:
             json.dumps(metadata["requested_affordance_regions"], separators=(",", ":")),
             "--output-dir",
             str(output_dir),
+            "--minimum-dropper-size-ratio",
+            str(metadata.get("minimum_dropper_size_ratio", 1.10)),
         ]
+        if "table_plane_reference" in metadata:
+            reference_path = input_dir / "table_plane_reference.json"
+            try:
+                reference = load_reference(reference_path)
+                if reference != parse_reference(metadata["table_plane_reference"]):
+                    raise ValueError("Saved reference differs from queued request")
+            except (ValueError, OSError) as exc:
+                error = dict(
+                    stage="input_validation",
+                    object=None,
+                    region=None,
+                    code="INVALID_TABLE_PLANE_REFERENCE",
+                    message=str(exc),
+                )
+                write_json(output_dir / "failure.json", error)
+                raise PipelineJobError(error) from exc
+            command.extend(["--table-plane-reference", str(reference_path)])
         manual_points = metadata.get("manual_affordance_points")
         if manual_points is not None:
             command.extend(
@@ -299,7 +324,22 @@ class JobManager:
                 }
             )
         result = json.loads(result_path.read_text(encoding="utf-8"))
-        validate_complex_result(output_dir, result, job_id, metadata)
+        try:
+            validate_complex_result(output_dir, result, job_id, metadata)
+        except (ValueError, KeyError, OSError, TypeError, ContractError) as exc:
+            error = (
+                exc.payload
+                if isinstance(exc, ContractError)
+                else {
+                    "stage": "result_validation",
+                    "object": None,
+                    "region": None,
+                    "code": "RESULT_CONTRACT_INVALID",
+                    "message": str(exc),
+                }
+            )
+            write_json(output_dir / "failure.json", error)
+            raise PipelineJobError(error) from exc
         completed_at = utc_now()
         job = self.get("complex_demo", job_id)
         job_document = {

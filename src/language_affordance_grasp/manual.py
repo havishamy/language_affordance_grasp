@@ -18,6 +18,8 @@ MANUAL_AFFORDANCE_KEYS = {
     ("wide_mouth_bottle", "body_grasp"),
     ("beaker", "mouth"),
     ("dropper", "bulb"),
+    ("dropper_a", "bulb"),
+    ("dropper_b", "bulb"),
 }
 
 

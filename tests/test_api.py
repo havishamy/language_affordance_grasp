@@ -15,6 +15,7 @@ from language_affordance_grasp.api.app import create_app
 from language_affordance_grasp.api.settings import ApiSettings
 from language_affordance_grasp.api.jobs import JobManager, PipelineJobError
 from language_affordance_grasp.utils import write_json
+from language_affordance_grasp.instances import DUAL_OBJECTS, affordances_for
 
 
 def png(array):
@@ -25,11 +26,17 @@ def png(array):
 
 class ApiContractTests(unittest.TestCase):
     def test_shutdown_releases_idle_worker(self):
-        before = {t.ident for t in threading.enumerate() if t.name == "qwen-sam3d-worker"}
+        before = {
+            t.ident for t in threading.enumerate() if t.name == "qwen-sam3d-worker"
+        }
         with TestClient(create_app(self.settings)):
-            running = {t.ident for t in threading.enumerate() if t.name == "qwen-sam3d-worker"}
+            running = {
+                t.ident for t in threading.enumerate() if t.name == "qwen-sam3d-worker"
+            }
             self.assertEqual(len(running - before), 1)
-        after = {t.ident for t in threading.enumerate() if t.name == "qwen-sam3d-worker"}
+        after = {
+            t.ident for t in threading.enumerate() if t.name == "qwen-sam3d-worker"
+        }
         self.assertEqual(after, before)
 
     def setUp(self):
@@ -82,6 +89,42 @@ class ApiContractTests(unittest.TestCase):
             self.assertEqual(response.status_code, 400)
             self.assertFalse(list(self.settings.complex_run_root.glob("*/status.json")))
 
+    def test_dual_invalid_ratio_or_incomplete_regions_rejected_before_queueing(self):
+        base = dict(
+            capture_id="test",
+            requested_objects=json.dumps(DUAL_OBJECTS),
+            requested_affordance_regions=json.dumps(affordances_for(DUAL_OBJECTS)),
+        )
+        cases = [
+            {**base, "minimum_dropper_size_ratio": value}
+            for value in ("1", "0", "nan", "inf")
+        ]
+        cases.append(
+            {
+                **base,
+                "requested_affordance_regions": json.dumps(
+                    {
+                        "wide_mouth_bottle": ["stopper", "body_grasp"],
+                        "beaker": ["mouth"],
+                        "dropper": ["bulb"],
+                    }
+                ),
+            }
+        )
+        with TestClient(create_app(self.settings)) as client:
+            for data in cases:
+                with self.subTest(data=data):
+                    response = client.post(
+                        "/v1/complex-demo/jobs",
+                        headers=self.headers,
+                        files=self.files(),
+                        data=data,
+                    )
+                    self.assertEqual(response.status_code, 400, response.text)
+                    self.assertFalse(
+                        list(self.settings.complex_run_root.glob("*/status.json"))
+                    )
+
     def test_worker_failure_is_queryable_and_result_not_published(self):
         def fail(manager, job_id):
             manager.update("complex_demo", job_id, state="running")
@@ -93,9 +136,10 @@ class ApiContractTests(unittest.TestCase):
                 }
             )
 
-        with patch.object(JobManager, "_run_complex_demo", fail), TestClient(
-            create_app(self.settings)
-        ) as client:
+        with (
+            patch.object(JobManager, "_run_complex_demo", fail),
+            TestClient(create_app(self.settings)) as client,
+        ):
             response = client.post(
                 "/v1/complex-demo/jobs",
                 headers=self.headers,

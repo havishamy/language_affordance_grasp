@@ -29,6 +29,19 @@ from .validation import (
     validate_request_shape,
     _load_mask,
 )
+from .instances import (
+    DUAL_OBJECTS,
+    INSTANCE_SEEDS,
+    object_class,
+    region_pairs,
+    region_argument,
+    scene_name,
+    MODEL_TRANSFORM_CONVENTION,
+)
+
+
+def requested_objects(args):
+    return parse_json_value(args.requested_objects_json, "requested_objects")
 
 
 def quaternion_wxyz_to_matrix(value: Any) -> np.ndarray:
@@ -130,9 +143,7 @@ def export_masked_depth_clouds(
     y = -((ys - float(intrinsics[1, 2])) / float(intrinsics[1, 1])) * z
     organized = np.stack([x, y, z], axis=-1)
     mask_paths = {
-        "wide_mouth_bottle": args.wide_mouth_bottle_mask,
-        "beaker": args.beaker_mask,
-        "dropper": args.dropper_mask,
+        name: getattr(args, name + "_mask") for name in requested_objects(args)
     }
     depth_dir = output_dir / "00_segmentation" / "depth_clouds"
     depth_dir.mkdir(parents=True, exist_ok=True)
@@ -230,11 +241,8 @@ def load_region(
 def make_overlays(args: argparse.Namespace, output_dir: Path) -> None:
     rgb = np.asarray(Image.open(args.rgb).convert("RGB"), dtype=np.float32)
     segmentation = rgb.copy()
-    for object_name, path in (
-        ("wide_mouth_bottle", args.wide_mouth_bottle_mask),
-        ("beaker", args.beaker_mask),
-        ("dropper", args.dropper_mask),
-    ):
+    for object_name in requested_objects(args):
+        path = getattr(args, object_name + "_mask")
         mask = _load_mask(path, rgb.shape[:2])
         segmentation[mask] = (
             0.55 * segmentation[mask] + 0.45 * OBJECT_COLORS[object_name]
@@ -246,12 +254,8 @@ def make_overlays(args: argparse.Namespace, output_dir: Path) -> None:
     )
 
     affordance = rgb.copy()
-    for object_name, region, path in (
-        ("wide_mouth_bottle", "stopper", args.stopper_heatmap),
-        ("wide_mouth_bottle", "body_grasp", args.body_grasp_heatmap),
-        ("beaker", "mouth", args.beaker_mouth_heatmap),
-        ("dropper", "bulb", args.bulb_heatmap),
-    ):
+    for object_name, region in region_pairs(requested_objects(args)):
+        path = getattr(args, region_argument(object_name, region) + "_heatmap")
         heatmap = np.asarray(np.load(path), dtype=np.float32)
         if heatmap.ndim == 3:
             heatmap = heatmap[..., 0]
@@ -267,6 +271,8 @@ def make_overlays(args: argparse.Namespace, output_dir: Path) -> None:
 
 
 def export_results(args: argparse.Namespace) -> dict[str, Any]:
+    from .table_reference import load_reference, result_confirmation
+
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     failure_path = output_dir / "failure.json"
@@ -293,6 +299,9 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
             args.requested_affordance_regions_json, "requested_affordance_regions"
         )
         validate_request_shape(objects, regions)
+        reference = load_reference(getattr(args, "table_plane_reference", None))
+        table_audits = {}
+        dual = objects == DUAL_OBJECTS
         world_from_opencv, calibration_info = resolve_world_from_opencv_camera(
             args.calibration, args.world_ee
         )
@@ -306,20 +315,39 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
         depth_clouds = export_masked_depth_clouds(args, output_dir, world_from_sam3d)
 
         object_inputs = {
-            "wide_mouth_bottle": (
-                args.wide_mouth_bottle_mesh,
-                args.wide_mouth_bottle_pose,
-                44,
-            ),
-            "beaker": (args.beaker_mesh, args.beaker_pose, 43),
-            "dropper": (args.dropper_mesh, args.dropper_pose, 42),
+            name: (
+                getattr(args, name + "_mesh"),
+                getattr(args, name + "_pose"),
+                INSTANCE_SEEDS[name],
+            )
+            for name in objects
         }
         region_inputs = {
-            ("wide_mouth_bottle", "stopper"): args.stopper_region,
-            ("wide_mouth_bottle", "body_grasp"): args.body_grasp_region,
-            ("beaker", "mouth"): args.beaker_mouth_region,
-            ("dropper", "bulb"): args.bulb_region,
+            (name, part): getattr(args, region_argument(name, part) + "_region")
+            for name, part in region_pairs(objects)
         }
+        if dual:
+            for field in ("mask", "mesh", "pose"):
+                paths = [
+                    Path(getattr(args, name + "_" + field)).resolve()
+                    for name in ("dropper_a", "dropper_b")
+                ]
+                if paths[0] == paths[1]:
+                    raise ContractError(
+                        "result_export",
+                        "DUPLICATE_DROPPER_ARTIFACT",
+                        f"Droppers share the same {field} input",
+                    )
+            paths = [
+                Path(region_inputs[name, "bulb"]).resolve()
+                for name in ("dropper_a", "dropper_b")
+            ]
+            if paths[0] == paths[1]:
+                raise ContractError(
+                    "result_export",
+                    "DUPLICATE_DROPPER_ARTIFACT",
+                    "Droppers share a projected bulb region",
+                )
         (output_dir / "models").mkdir(parents=True, exist_ok=True)
         result_objects: dict[str, Any] = {}
         world_scene_meshes: list[trimesh.Trimesh] = []
@@ -332,8 +360,8 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
                 translation = np.asarray(
                     pose["translation_pytorch3d"], dtype=np.float64
                 )
-                # Support geometry is diagnostic; final silhouette IoU selects
-                # the direction, including when support evidence is absent.
+                # Retain recovery's selected pose, including its soft support
+                # tie-break and fallback when support evidence is absent.
             except Exception as exc:
                 raise ContractError(
                     "model_export",
@@ -353,6 +381,15 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
                     "Scale/translation is invalid",
                     object_name,
                 )
+            if reference is not None:
+                if pose.get("table_plane_source") != "base_reference":
+                    raise ContractError(
+                        "result_export",
+                        "TABLE_REFERENCE_NOT_APPLIED",
+                        "Requested base reference was not used for initialization",
+                        object_name,
+                    )
+                table_audits[object_name] = pose.get("table_plane_initialization_audit")
 
             sam3d_from_object = np.eye(4, dtype=np.float64)
             sam3d_from_object[:3, :3] = rotation
@@ -397,6 +434,8 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
                 output_dir / artifact, world_points, OBJECT_COLORS[object_name]
             )
             object_payload: dict[str, Any] = {
+                "instance_id": object_name,
+                "object_class": object_class(object_name),
                 "model_id": canonical_model_id(mesh, rotation, translation, scale),
                 "T_world_object": world_from_object.tolist(),
                 "scale": [scale, scale, scale],
@@ -470,6 +509,14 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
                     requested_region,
                 )
                 world_region = transform_points(camera_region, world_from_sam3d)
+                if dual and (len(world_region) < 3 or region_scores is None):
+                    raise ContractError(
+                        "affordance_region_export",
+                        "INVALID_REGION_FILE",
+                        "Dual-instance regions require at least three points with their own finite scores",
+                        object_name,
+                        requested_region,
+                    )
                 if len(world_region) > args.max_region_points:
                     rng = np.random.default_rng(seed + len(requested_region))
                     selected_indices = np.sort(
@@ -482,6 +529,9 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
                     world_region = world_region[selected_indices]
                     if region_scores is not None:
                         region_scores = region_scores[selected_indices]
+                if dual:
+                    # JSON and NPZ have exactly the same serialized points/order.
+                    world_region = world_region.astype(np.float32).astype(np.float64)
                 region_artifact = (
                     Path("affordance_regions")
                     / object_name
@@ -511,11 +561,15 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
                     "points_world_artifact": region_artifact.as_posix(),
                     "points_world_npz_artifact": region_npz_artifact.as_posix(),
                 }
+                if dual:
+                    object_payload["affordance_regions"][requested_region]["scores"] = (
+                        region_scores.astype(np.float32).tolist()
+                    )
             result_objects[object_name] = object_payload
 
         scene_world = trimesh.util.concatenate(tuple(world_scene_meshes))
-        scene_world_ply = Path("models") / "three_object_scene_world.ply"
-        scene_world_glb = Path("models") / "three_object_scene_world.glb"
+        scene_world_ply = Path("models") / (scene_name(objects) + ".ply")
+        scene_world_glb = Path("models") / (scene_name(objects) + ".glb")
         scene_world.export(output_dir / scene_world_ply)
         scene_world.export(output_dir / scene_world_glb)
         make_overlays(args, output_dir)
@@ -525,12 +579,17 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
             "capture_id": args.capture_id,
             "frame": "world",
             "units": "meters",
-            "model_transform_convention": "p_world = T_world_object @ [scale * p_object, 1]",
+            "model_transform_convention": MODEL_TRANSFORM_CONVENTION,
             "requested_objects": objects,
+            "table_plane_source": "base_reference"
+            if reference is not None
+            else "depth_ransac",
             "objects": result_objects,
             "artifacts": {
-                "three_object_scene_world_ply": scene_world_ply.as_posix(),
-                "three_object_scene_world_glb": scene_world_glb.as_posix(),
+                scene_name(objects) + "_ply": scene_world_ply.as_posix(),
+                scene_name(objects) + "_glb": scene_world_glb.as_posix(),
+                "scene_world_ply": scene_world_ply.as_posix(),
+                "scene_world_glb": scene_world_glb.as_posix(),
                 "segmentation_overlay": "overlays/segmentation_overlay.png",
                 "affordance_overlay": "overlays/affordance_overlay.png",
                 "pipeline_log": "pipeline.log",
@@ -548,6 +607,18 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
                 "T_world_from_sam3d": world_from_sam3d.tolist(),
             },
         }
+        if reference is not None:
+            payload["table_plane_reference"] = result_confirmation(
+                reference, table_audits
+            )
+        if dual:
+            from .dropper_size import rank_exported_droppers
+
+            payload["dropper_size_ranking"] = rank_exported_droppers(
+                output_dir,
+                result_objects,
+                getattr(args, "minimum_dropper_size_ratio", 1.10),
+            )
         perception_path = output_dir / "perception.json"
         if perception_path.is_file():
             perception = json.loads(perception_path.read_text(encoding="utf-8"))

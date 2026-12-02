@@ -16,7 +16,19 @@ import sys
 import numpy as np
 from PIL import Image
 
-from language_affordance_grasp.validation import ContractError
+from language_affordance_grasp.validation import (
+    ContractError,
+    OBJECT_COLORS,
+    REGION_COLORS,
+    validate_request_shape,
+)
+from language_affordance_grasp.instances import (
+    SINGLE_OBJECTS,
+    DUAL_OBJECTS,
+    object_class,
+    region_pairs,
+    affordances_for,
+)
 from language_affordance_grasp.utils import write_json
 from language_affordance_grasp.models.qwen import QwenModel
 from language_affordance_grasp.models.sam2 import SAM2Model
@@ -40,8 +52,25 @@ DESCRIPTIONS = {
 }
 
 
-def object_grounding_prompt(descriptions):
+def object_grounding_prompt(descriptions, objects=OBJECTS):
     """Positive appearance descriptions; no image positions or reference clicks."""
+    if list(objects) == DUAL_OBJECTS:
+        return (
+            "请定位图中的四个完整器皿实例：\n"
+            + "\n".join(
+                f"{name}（类别{object_class(name)}）：{descriptions[name]}"
+                for name in objects
+            )
+            + "\ndropper_a和dropper_b必须是两个不同的完整胶头滴瓶，各自包含胶头、瓶颈、瓶身和瓶底。"
+            "a/b只是中性实例ID，任意分配后保持独立；不要判断大小角色，不要使用颜色、位置或标签推断用途。"
+            "不得把同一瓶子重复输出，也不要把一个瓶子的胶头和瓶身分成两个实例。"
+            "JSON顶层键必须是wide_mouth_bottle、beaker、dropper_a、dropper_b。"
+            '每个键的值格式为{"found":true,"bbox_2d":[x1,y1,x2,y2],'
+            '"point_2d":[x,y],"negative_points_2d":[]}。'
+            "所有坐标相对当前整图，使用0到1000归一化坐标，顺序x、y。"
+            "bbox必须包含从顶部附件到底部的完整器皿，前景点选在该实例可见表面。"
+            "看不到目标则found=false；若只看到一个滴瓶，另一个必须found=false。只输出JSON。"
+        )
     return (
         "按顶部附件的外观区分图中的三个器皿：\n"
         + "\n".join(
@@ -119,8 +148,9 @@ def mask_bbox(mask):
 
 def distinct_instances(masks, maximum_iou=0.85):
     pairs = []
-    for i, a in enumerate(OBJECTS):
-        for b in OBJECTS[i + 1 :]:
+    objects = list(masks)
+    for i, a in enumerate(objects):
+        for b in objects[i + 1 :]:
             intersection = int((masks[a] & masks[b]).sum())
             iou = float(intersection / max(int((masks[a] | masks[b]).sum()), 1))
             containment = float(
@@ -143,11 +173,11 @@ def distinct_instances(masks, maximum_iou=0.85):
     }
 
 
-def validate_saved_instances(root, rgb_path):
+def validate_saved_instances(root, rgb_path, objects=OBJECTS):
     with Image.open(rgb_path) as image:
         size = image.size
     masks = {}
-    for obj in OBJECTS:
+    for obj in objects:
         path = root / "00_segmentation" / obj / "mask.png"
         mask = np.asarray(Image.open(path).convert("L")) > 0
         if mask.shape != (size[1], size[0]) or int(mask.sum()) < 100:
@@ -172,6 +202,12 @@ def validate_saved_instances(root, rgb_path):
 class Perception:
     def __init__(self, args):
         self.args = args
+        self.instance_ids = json.loads(
+            getattr(args, "requested_objects_json", json.dumps(SINGLE_OBJECTS))
+        )
+        validate_request_shape(self.instance_ids, affordances_for(self.instance_ids))
+        self.part_ids = region_pairs(self.instance_ids)
+        self.dual = self.instance_ids == DUAL_OBJECTS
         self.root = Path(args.output_dir)
         self.rgb = Image.open(args.rgb).convert("RGB")
         self.array = np.asarray(self.rgb)
@@ -210,9 +246,17 @@ class Perception:
 
     def objects(self):
         self.stage = "object_grounding"
-        prompt = object_grounding_prompt(
-            {obj: getattr(self.args, obj + "_description") for obj in OBJECTS}
-        )
+        descriptions = {
+            obj: getattr(self.args, object_class(obj) + "_description")
+            for obj in self.instance_ids
+        }
+        if self.dual:
+            descriptions.update(
+                wide_mouth_bottle="带瓶塞或瓶盖、瓶口较宽的玻璃瓶，与顶部带长胶头的滴瓶不同。",
+                dropper_a="顶部有橡胶胶头的完整玻璃滴瓶，两个不同实例中的一个。",
+                dropper_b="顶部有橡胶胶头的完整玻璃滴瓶，必须与dropper_a为不同实例。",
+            )
+        prompt = object_grounding_prompt(descriptions, self.instance_ids)
         last = None
         for attempt in range(1, 3):
             try:
@@ -221,14 +265,24 @@ class Perception:
                     prompt,
                     self.root / "00_segmentation/qwen_objects",
                     attempt,
-                    768,
+                    1024 if self.dual else 768,
                 )
                 predictions = {
-                    obj: coordinates(parsed[obj], self.rgb.size) for obj in OBJECTS
+                    obj: coordinates(parsed[obj], self.rgb.size)
+                    for obj in self.instance_ids
                 }
+                if self.dual:
+                    for name, peer in (
+                        ("dropper_a", "dropper_b"),
+                        ("dropper_b", "dropper_a"),
+                    ):
+                        predictions[name]["negative_points_uv"] = [
+                            predictions[peer]["point_uv"],
+                            *predictions[name]["negative_points_uv"][:1],
+                        ]
                 self.stage = "object_segmentation"
                 masks = {}
-                for i, obj in enumerate(OBJECTS):
+                for obj in self.instance_ids:
                     self.obj = obj
                     mask, score = self.segment(self.rgb, predictions[obj])
                     if int(mask.sum()) < 100:
@@ -245,21 +299,24 @@ class Perception:
                     self.save_overlay(
                         directory / "overlay.png",
                         mask,
-                        [(255, 150, 40), (70, 220, 120), (50, 180, 255)][i],
+                        OBJECT_COLORS[obj],
                     )
                     write_json(
                         directory / "detections.json",
                         {
                             "source": "qwen_sam",
                             "object": obj,
-                            "object_prompt_version": OBJECT_PROMPT_VERSION,
-                            "object_description": getattr(
-                                self.args, obj + "_description"
-                            ),
+                            "instance_id": obj,
+                            "object_class": object_class(obj),
+                            "object_prompt_version": "dual_instance_size_v1"
+                            if self.dual
+                            else OBJECT_PROMPT_VERSION,
+                            "object_description": descriptions[obj],
                             "confidence_type": "SAM mask quality, not object-class probability",
                             "detections": [
                                 {
-                                    "class_name": obj,
+                                    "class_name": object_class(obj),
+                                    "instance_id": obj,
                                     "confidence": score,
                                     "bbox_xyxy": mask_bbox(mask),
                                 }
@@ -285,7 +342,7 @@ class Perception:
                 prompt += (
                     "\n上次输出无效："
                     + str(exc)
-                    + "。重新检查三个实例的身份，不要重复选择同一个物体。"
+                    + f"。重新检查{len(self.instance_ids)}个实例的身份，不要重复选择同一个物体。"
                 )
         raise ContractError(
             "object_segmentation", "QWEN_SAM_INVALID_INSTANCES", str(last)
@@ -293,7 +350,7 @@ class Perception:
 
     def parts(self, masks):
         generated = {}
-        for index, (obj, region) in enumerate(PARTS):
+        for obj, region in self.part_ids:
             self.stage, self.obj, self.region = "affordance_grounding", obj, region
             mask = masks[obj]
             x1, y1, x2, y2 = mask_bbox(mask)
@@ -354,12 +411,14 @@ class Perception:
             self.save_overlay(
                 directory / "affordance_overlay.png",
                 full,
-                [(255, 255, 255), (255, 130, 30), (255, 215, 0), (255, 0, 255)][index],
+                REGION_COLORS[obj, region],
             )
             ys, xs = np.where(full)
             metadata = {
                 "source": "qwen_sam",
                 "object": obj,
+                "instance_id": obj,
+                "object_class": object_class(obj),
                 "region": region,
                 "qwen_model": self.args.model,
                 "quantization": self.args.quantization,
@@ -410,7 +469,13 @@ class Perception:
             self.root / "perception.json",
             {
                 "backend": "qwen_sam",
-                "object_prompt_version": OBJECT_PROMPT_VERSION,
+                "object_prompt_version": "dual_instance_size_v1"
+                if self.dual
+                else OBJECT_PROMPT_VERSION,
+                "requested_objects": self.instance_ids,
+                "instance_classes": {
+                    obj: object_class(obj) for obj in self.instance_ids
+                },
                 "qwen_model": self.args.model,
                 "quantization": self.args.quantization,
                 "sam_checkpoint": self.args.sam_checkpoint,
@@ -437,6 +502,7 @@ def main():
     parser.add_argument("--sam-checkpoint", required=True)
     parser.add_argument("--objects-only", action="store_true")
     parser.add_argument("--validate-masks-only", action="store_true")
+    parser.add_argument("--requested-objects-json", default=json.dumps(SINGLE_OBJECTS))
     for name in OBJECTS:
         parser.add_argument(
             "--" + name.replace("_", "-") + "-description",
@@ -455,7 +521,9 @@ def main():
     runner = None
     try:
         if args.validate_masks_only:
-            validate_saved_instances(root, args.rgb)
+            objects = json.loads(args.requested_objects_json)
+            validate_request_shape(objects, affordances_for(objects))
+            validate_saved_instances(root, args.rgb, objects)
             (root / "failure.json").unlink(missing_ok=True)
             return
         (root / "failure.json").unlink(missing_ok=True)

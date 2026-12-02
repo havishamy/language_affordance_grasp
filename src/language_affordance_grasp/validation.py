@@ -11,8 +11,14 @@ from PIL import Image
 
 
 from .utils import write_json
+from .instances import (
+    SINGLE_OBJECTS,
+    DUAL_OBJECTS,
+    affordances_for,
+    DEFAULT_MINIMUM_DROPPER_SIZE_RATIO,
+)
 
-SUPPORTED_OBJECTS = ["wide_mouth_bottle", "beaker", "dropper"]
+SUPPORTED_OBJECTS = SINGLE_OBJECTS
 
 
 SUPPORTED_AFFORDANCES = {
@@ -20,12 +26,15 @@ SUPPORTED_AFFORDANCES = {
     "beaker": ["mouth"],
     "dropper": ["bulb"],
 }
+DUAL_AFFORDANCES = affordances_for(DUAL_OBJECTS)
 
 
 OBJECT_COLORS = {
     "wide_mouth_bottle": np.asarray([255, 150, 40], dtype=np.uint8),
     "beaker": np.asarray([70, 220, 120], dtype=np.uint8),
     "dropper": np.asarray([50, 180, 255], dtype=np.uint8),
+    "dropper_a": np.asarray([50, 180, 255], dtype=np.uint8),
+    "dropper_b": np.asarray([190, 120, 255], dtype=np.uint8),
 }
 
 
@@ -34,6 +43,8 @@ REGION_COLORS = {
     ("wide_mouth_bottle", "body_grasp"): np.asarray([255, 130, 30], dtype=np.float32),
     ("beaker", "mouth"): np.asarray([255, 215, 0], dtype=np.float32),
     ("dropper", "bulb"): np.asarray([255, 0, 255], dtype=np.float32),
+    ("dropper_a", "bulb"): np.asarray([255, 0, 255], dtype=np.float32),
+    ("dropper_b", "bulb"): np.asarray([120, 100, 255], dtype=np.float32),
 }
 
 
@@ -68,18 +79,37 @@ def parse_json_value(value: str, label: str) -> Any:
 
 
 def validate_request_shape(objects: Any, regions: Any) -> None:
-    if objects != SUPPORTED_OBJECTS:
+    if objects != SINGLE_OBJECTS and objects != DUAL_OBJECTS:
         raise ContractError(
             "input_validation",
             "UNSUPPORTED_OBJECT_REQUEST",
-            f"requested_objects must be exactly {SUPPORTED_OBJECTS}, got {objects!r}",
+            f"requested_objects must be {SINGLE_OBJECTS} or {DUAL_OBJECTS}, got {objects!r}",
         )
-    if regions != SUPPORTED_AFFORDANCES:
+    expected = affordances_for(objects)
+    if regions != expected:
         raise ContractError(
             "input_validation",
             "UNSUPPORTED_AFFORDANCE_REQUEST",
-            f"requested_affordance_regions must be exactly {SUPPORTED_AFFORDANCES}, got {regions!r}",
+            f"requested_affordance_regions must be exactly {expected}, got {regions!r}",
         )
+
+
+def validate_minimum_dropper_size_ratio(value=DEFAULT_MINIMUM_DROPPER_SIZE_RATIO):
+    try:
+        ratio = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ContractError(
+            "input_validation",
+            "INVALID_DROPPER_SIZE_RATIO",
+            "minimum_dropper_size_ratio must be finite and > 1",
+        ) from exc
+    if isinstance(value, bool) or not np.isfinite(ratio) or ratio <= 1:
+        raise ContractError(
+            "input_validation",
+            "INVALID_DROPPER_SIZE_RATIO",
+            "minimum_dropper_size_ratio must be finite and > 1",
+        )
+    return ratio
 
 
 def _load_mapping(path: str | Path, label: str) -> dict[str, Any]:
@@ -99,11 +129,22 @@ def _load_mapping(path: str | Path, label: str) -> dict[str, Any]:
 
 
 def validate_inputs(args: argparse.Namespace) -> dict[str, Any]:
+    from .table_reference import load_reference
+
+    try:
+        reference = load_reference(getattr(args, "table_plane_reference", None))
+    except (ValueError, OSError) as exc:
+        raise ContractError(
+            "input_validation", "INVALID_TABLE_PLANE_REFERENCE", str(exc)
+        ) from exc
     objects = parse_json_value(args.requested_objects_json, "requested_objects")
     regions = parse_json_value(
         args.requested_affordance_regions_json, "requested_affordance_regions"
     )
     validate_request_shape(objects, regions)
+    ratio = validate_minimum_dropper_size_ratio(
+        getattr(args, "minimum_dropper_size_ratio", DEFAULT_MINIMUM_DROPPER_SIZE_RATIO)
+    )
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", args.capture_id):
         raise ContractError(
             "input_validation",
@@ -220,6 +261,10 @@ def validate_inputs(args: argparse.Namespace) -> dict[str, Any]:
         "requested_objects": objects,
         "requested_affordance_regions": regions,
     }
+    if objects == DUAL_OBJECTS:
+        result["minimum_dropper_size_ratio"] = ratio
+    if reference is not None:
+        result["table_plane_reference"] = reference
     if args.output:
         write_json(Path(args.output), result)
     print(json.dumps(result, ensure_ascii=False, indent=2))

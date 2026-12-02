@@ -354,6 +354,54 @@ def estimate_contact_point(
     return support_points.mean(axis=0).astype(np.float32)
 
 
+def base_table_initialization_context(object_mask, intrinsics, world_from_camera, reference):
+    """Express base z=0 in this camera and intersect bottom rays; no depth fit."""
+    from language_affordance_grasp.table_reference import plane_in_camera
+
+    normal, offset = plane_in_camera(world_from_camera, reference)
+    pixels = support_pixels_from_mask(object_mask, bottom_band=5)
+    points = intersect_rays_with_plane(rays_from_pixels(pixels, intrinsics), normal, offset)
+    valid = np.isfinite(points).all(axis=1)
+    points, pixels = points[valid], pixels[valid]
+    if not len(points):
+        raise ValueError("Requested base plane has no forward intersection with the object bottom rays")
+    median = np.median(points, axis=0)
+    distance = np.linalg.norm(points - median, axis=1)
+    keep = distance <= np.percentile(distance, 85)
+    points, pixels = points[keep], pixels[keep]
+    anchor = points.mean(axis=0).astype(np.float32)
+    # Table geometry below is only a visualization of the known plane.
+    tangent_seed = np.array([0., 0., 1.])
+    if abs(tangent_seed @ normal) > .95:
+        tangent_seed = np.array([1., 0., 0.])
+    tangent_u = tangent_seed - (tangent_seed @ normal) * normal
+    tangent_u /= np.linalg.norm(tangent_u)
+    tangent_v = np.cross(normal, tangent_u)
+    h, w = object_mask.shape
+    xx, yy = np.meshgrid(np.linspace(0, w-1, 12), np.linspace(h/3, h-1, 12))
+    grid = np.c_[xx.ravel(), yy.ravel()]
+    table_points = intersect_rays_with_plane(rays_from_pixels(grid, intrinsics), normal, offset)
+    table_points = table_points[np.isfinite(table_points).all(axis=1)]
+    if not len(table_points):
+        table_points = points
+    rel = table_points - anchor
+    # Avoid a degenerate debug rectangle without imposing object dimensions.
+    minimum_span = float(anchor[2] / max(float(intrinsics[0, 0]), 1) * 20)
+    u = np.quantile(rel @ tangent_u, [.05, .95])
+    v = np.quantile(rel @ tangent_v, [.05, .95])
+    u = [min(u[0], -minimum_span), max(u[1], minimum_span)]
+    v = [min(v[0], -minimum_span), max(v[1], minimum_span)]
+    corners = np.array([anchor + a*tangent_u + b*tangent_v for a,b in
+                        ((u[0],v[0]),(u[1],v[0]),(u[1],v[1]),(u[0],v[1]))], dtype=np.float32)
+    plane = PlaneEstimate(normal=np.asarray(normal, dtype=np.float32), offset=float(offset),
+                          centroid=anchor.copy(), tangent_u=tangent_u.astype(np.float32),
+                          tangent_v=tangent_v.astype(np.float32), point_count=0, corners=corners)
+    bottom = BottomDepthAnchorEstimate(point_pytorch3d=anchor.copy(), point_camera=anchor.copy(),
+                                      support_pixels_xy=pixels, sampled_pixels_xy=pixels.copy(),
+                                      sampled_points_camera=points.astype(np.float32), mean_search_offset_px=0.)
+    return plane, anchor, bottom
+
+
 def infer_upright_axis_sign_from_image(
     mask: np.ndarray, rgb_image: np.ndarray
 ) -> float:
@@ -1584,6 +1632,8 @@ def recover_glass_pose_depth_anchor(
     overlay_every_n_steps: int = 10,
     alignment_every_n_steps: int = 10,
     refinement_options: Optional[dict] = None,
+    table_plane_reference: Optional[dict] = None,
+    world_from_camera: Optional[np.ndarray] = None,
     _prepared_context: Optional[dict] = None,
 ) -> GlassPoseResult:
     options = {
@@ -1643,7 +1693,9 @@ def recover_glass_pose_depth_anchor(
         "forced_axis_sign"
     ] not in {-1, 0, 1}:
         raise ValueError("Invalid direction search / forced sign")
-    if options["direction_choice"] not in {"final_iou", "validated_final_iou"}:
+    if options["direction_choice"] not in {
+        "final_iou", "validated_final_iou", "support_tiebreak"
+    }:
         raise ValueError("Unknown final direction choice")
     if scale_search_steps < 0:
         raise ValueError("scale_search_steps must be non-negative")
@@ -1667,21 +1719,24 @@ def recover_glass_pose_depth_anchor(
     os.makedirs(alignment_sequence_dir, exist_ok=True)
     device_t = torch.device(device)
 
+    from language_affordance_grasp.table_reference import parse_reference, initialize_camera_pose_z_only
+
+    reference = parse_reference(table_plane_reference)
     if _prepared_context is None:
         pointmap = backproject_depth_to_pointmap(depth_image, intrinsics)
-        plane = estimate_table_plane(pointmap, object_mask, table_mask=table_mask)
-        contact_point = estimate_contact_point(object_mask, intrinsics, plane)
+        if reference is None:
+            plane = estimate_table_plane(pointmap, object_mask, table_mask=table_mask)
+            contact_point = estimate_contact_point(object_mask, intrinsics, plane)
+            bottom_anchor = estimate_bottom_table_depth_anchor(
+                pointmap=pointmap, object_mask=object_mask, intrinsics=intrinsics, plane=plane,
+                max_search_down_px=max_search_down_px, support_bottom_band=support_bottom_band,
+                local_window_radius_px=local_window_radius_px, max_depth_deviation_m=max_depth_deviation_m)
+        else:
+            if world_from_camera is None:
+                raise ValueError("Base table initialization requires the unchanged camera-to-base calibration chain")
+            plane, contact_point, bottom_anchor = base_table_initialization_context(
+                object_mask, intrinsics, world_from_camera, reference)
         image_end_sign = infer_upright_axis_sign_from_image(object_mask, rgb_image)
-        bottom_anchor = estimate_bottom_table_depth_anchor(
-            pointmap=pointmap,
-            object_mask=object_mask,
-            intrinsics=intrinsics,
-            plane=plane,
-            max_search_down_px=max_search_down_px,
-            support_bottom_band=support_bottom_band,
-            local_window_radius_px=local_window_radius_px,
-            max_depth_deviation_m=max_depth_deviation_m,
-        )
     else:
         pointmap = _prepared_context["pointmap"]
         plane = _prepared_context["plane"]
@@ -1742,6 +1797,8 @@ def recover_glass_pose_depth_anchor(
             overlay_every_n_steps=overlay_every_n_steps,
             alignment_every_n_steps=alignment_every_n_steps,
             _prepared_context=shared,
+            table_plane_reference=reference,
+            world_from_camera=world_from_camera,
         )
         comparisons = []
         candidates = []
@@ -1805,24 +1862,36 @@ def recover_glass_pose_depth_anchor(
                         "error": f"{type(exc).__name__}: {exc}",
                     }
                 )
-        eligible = candidates
-        if options["direction_choice"] == "validated_final_iou":
-            eligible = [
-                c
-                for c in candidates
-                if c[3].get("orientation_validation", {}).get("valid") is True
-            ]
-        if not eligible:
+        if not candidates:
             raise ValueError(f"Both axis directions failed: {comparisons}")
-        _, result, chosen_folder, metadata = max(eligible, key=lambda c: c[0])
+        from language_affordance_grasp.pose.axes import choose_direction_index
+
+        selected_index = choose_direction_index(
+            [
+                {"final_fullres_iou": c[0],
+                 "orientation_validation": c[3].get("orientation_validation")}
+                for c in candidates
+            ],
+            options["direction_choice"],
+        )
+        selected_iou, result, chosen_folder, metadata = candidates[selected_index]
         comparison = {
-            "selection": "highest final original-resolution IoU after independent full optimization",
+            "selection": (
+                "highest final original-resolution IoU with reliable support breaking ties within 0.03"
+                if options["direction_choice"] == "support_tiebreak"
+                else "highest final original-resolution IoU after independent full optimization"
+            ),
             "orientation_gate": options["direction_choice"],
             "candidates": comparisons,
             "chosen_folder": chosen_folder,
-            "chosen_final_fullres_iou": max(c[0] for c in eligible),
+            "chosen_final_fullres_iou": selected_iou,
             "ungated_highest_iou": max(c[0] for c in candidates),
         }
+        if options["direction_choice"] == "support_tiebreak":
+            comparison["support_iou_tolerance"] = 0.03
+            comparison["support_tiebreak_applied"] = selected_iou < max(
+                c[0] for c in candidates
+            )
         shutil.copytree(chosen_folder, output_dir, dirs_exist_ok=True)
 
         def rewrite(value):
@@ -2308,6 +2377,27 @@ def recover_glass_pose_depth_anchor(
             parameter_groups.append({"params": [lift_n], "lr": float(lr_lift)})
         optimizer = torch.optim.Adam(parameter_groups)
 
+        initialization_audit = None
+        if reference is not None:
+            # The new operation is applied once to this optimizer candidate's
+            # actual initial pose, after its original direction/scale search.
+            # It changes only world Z, then re-encodes the pose as the existing
+            # camera-frame support anchor. Normal optimization follows unchanged.
+            scale0 = float(torch.exp(log_scale).detach().cpu().item())
+            translation0 = anchor_t_inner - (
+                support_center_local_t_inner * torch.exp(log_scale)
+            ) @ base_rotation_t_inner.transpose(0, 1)
+            camera_pose0 = np.eye(4, dtype=np.float64)
+            camera_pose0[:3, :3] = base_rotation_t_inner.detach().cpu().numpy()
+            camera_pose0[:3, 3] = translation0.detach().cpu().numpy()
+            camera_pose1, initialization_audit = initialize_camera_pose_z_only(
+                local_vertices_inner, camera_pose0, scale0, world_from_camera, reference)
+            anchor_after = anchor_t_inner.detach().cpu().numpy().astype(np.float64)
+            anchor_after += camera_pose1[:3, 3] - camera_pose0[:3, 3]
+            anchor_t_inner = torch.tensor(anchor_after, device=active_device, dtype=torch.float32)
+            append_jsonl_record(optimization_log_path, dict(
+                event="table_plane_initialization", source="base_reference", audit=initialization_audit))
+
         best_state_inner = None
         best_loss_inner = float("inf")
         best_step_inner = -1
@@ -2675,6 +2765,7 @@ def recover_glass_pose_depth_anchor(
                 break
 
         if best_state_inner is not None:
+            best_state_inner["table_plane_initialization_audit"] = initialization_audit
             best_state_inner["optimization_steps_run"] = step + 1
             best_state_inner["optimization_best_loss"] = float(best_loss_inner)
             best_state_inner["optimization_best_step"] = int(best_step_inner)
@@ -2860,6 +2951,9 @@ def recover_glass_pose_depth_anchor(
         )
         payload["optimization_steps_run"] = best_state.get("optimization_steps_run")
         payload["refinement_options"] = options
+        payload["table_plane_source"] = "base_reference" if reference is not None else "depth_ransac"
+        if reference is not None:
+            payload["table_plane_initialization_audit"] = best_state["table_plane_initialization_audit"]
         payload["axis_estimation"] = best_state.get("axis_estimation")
         payload["main_axis_camera"] = axis_world_camera.tolist()
         payload["main_axis_origin_camera"] = mesh_center_camera.tolist()

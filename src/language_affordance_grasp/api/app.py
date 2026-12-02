@@ -9,18 +9,34 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    UploadFile,
+    Request,
+)
 from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image as PILImage
 
 from .settings import ApiSettings
 from .jobs import JobManager
 from .bundles import build_complex_bundle
+from language_affordance_grasp.table_reference import parse_reference
 from language_affordance_grasp.utils import write_json, utc_now, save_upload
 from language_affordance_grasp.validation import (
     ContractError,
     validate_inputs,
     validate_request_shape,
+    validate_minimum_dropper_size_ratio,
+)
+from language_affordance_grasp.instances import (
+    SINGLE_OBJECTS,
+    DUAL_OBJECTS,
+    region_pairs,
 )
 
 Workflow = Literal["complex_demo"]
@@ -51,14 +67,14 @@ def _validate_common_form(depth_scale: float, gpu: int | None) -> None:
 
 
 def _normalize_manual_affordance_points(
-    payload: Any, width: int, height: int
+    payload: Any, width: int, height: int, objects=SINGLE_OBJECTS
 ) -> dict[str, dict[str, list[float]]]:
     if not isinstance(payload, dict):
         raise HTTPException(
             status_code=400, detail="Manual affordance payload must be a JSON object"
         )
     normalized: dict[str, dict[str, list[float]]] = {}
-    for object_name, region_name in MANUAL_AFFORDANCE_POINT_PATHS:
+    for object_name, region_name in region_pairs(objects):
         object_points = payload.get(object_name)
         point = (
             object_points.get(region_name) if isinstance(object_points, dict) else None
@@ -89,7 +105,7 @@ def _normalize_manual_affordance_points(
     return normalized
 
 
-def _manual_resume_prerequisites(job_dir: Path) -> list[str]:
+def _manual_resume_prerequisites(job_dir: Path, objects=SINGLE_OBJECTS) -> list[str]:
     missing: list[str] = []
     for relative in (
         "inputs/rgb.png",
@@ -99,7 +115,7 @@ def _manual_resume_prerequisites(job_dir: Path) -> list[str]:
     ):
         if not (job_dir / relative).is_file():
             missing.append(relative)
-    for object_name in ("wide_mouth_bottle", "beaker", "dropper"):
+    for object_name in objects:
         relative = f"output/00_segmentation/{object_name}/mask.png"
         path = job_dir / relative
         if not path.is_file():
@@ -125,7 +141,7 @@ def _manual_resume_prerequisites(job_dir: Path) -> list[str]:
     return missing
 
 
-def _manual_affordance_ui_html(job_id: str) -> str:
+def _manual_affordance_ui_html(job_id: str, objects=SINGLE_OBJECTS) -> str:
     template = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -239,6 +255,19 @@ document.getElementById("submit").onclick = async () => {
   } catch (error) { statusBox.textContent = String(error); }
 })();
 </script></main></body></html>"""
+    if list(objects) == DUAL_OBJECTS:
+        template = template.replace(
+            "人工指定四个 Affordance 点", "人工指定五个 Affordance 点"
+        )
+        template = template.replace("滴管胶头。坐标", "滴瓶 a 胶头、滴瓶 b 胶头。坐标")
+        template = template.replace(
+            '<option value="dropper">滴管分割</option>',
+            '<option value="dropper_a">滴瓶 a 分割</option><option value="dropper_b">滴瓶 b 分割</option>',
+        )
+        template = template.replace(
+            '["dropper", "bulb", "滴管胶头", "#da77f2"]',
+            '["dropper_a", "bulb", "滴瓶 a 胶头", "#da77f2"],\n  ["dropper_b", "bulb", "滴瓶 b 胶头", "#7864ff"]',
+        )
     return template.replace("__JOB_ID__", job_id)
 
 
@@ -309,6 +338,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
 
     @app.post("/v1/complex-demo/jobs", status_code=202)
     async def submit_complex_job(
+        request: Request,
         rgb: UploadFile = File(...),
         depth: UploadFile = File(...),
         camera: UploadFile = File(...),
@@ -320,6 +350,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             '{"wide_mouth_bottle":["stopper","body_grasp"],"beaker":["mouth"],"dropper":["bulb"]}'
         ),
         gpu: int | None = Form(None),
+        minimum_dropper_size_ratio: float = Form(1.10),
+        table_plane_reference: str | None = Form(None),
         _: None = Depends(authorize),
         jobs: JobManager = Depends(manager),
     ) -> dict[str, Any]:
@@ -330,6 +362,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         )
         try:
             validate_request_shape(objects, regions)
+            ratio = validate_minimum_dropper_size_ratio(minimum_dropper_size_ratio)
         except ContractError as exc:
             raise HTTPException(status_code=400, detail=exc.payload) from exc
         metadata = {
@@ -339,6 +372,35 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             "requested_affordance_regions": regions,
             "gpu": gpu,
         }
+        try:
+            # Optional Form(None) may coerce an explicit empty string to None.
+            # Preserve the distinction: omitted means legacy, supplied-invalid
+            # must fail rather than silently choosing the depth branch.
+            form = await request.form()
+            if "table_plane_reference" in form:
+                values = form.getlist("table_plane_reference")
+                if len(values) != 1 or not isinstance(values[0], str):
+                    raise ValueError("Supply one JSON text field table_plane_reference")
+                table_plane_reference = values[0]
+            if (
+                table_plane_reference is not None
+                and len(table_plane_reference.encode()) > settings.max_json_bytes
+            ):
+                raise ValueError("table_plane_reference exceeds JSON input limit")
+            reference = parse_reference(table_plane_reference)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "stage": "input_validation",
+                    "code": "INVALID_TABLE_PLANE_REFERENCE",
+                    "message": str(exc),
+                },
+            ) from exc
+        if reference is not None:
+            metadata["table_plane_reference"] = reference
+        if objects == DUAL_OBJECTS:
+            metadata["minimum_dropper_size_ratio"] = ratio
         job = jobs.create_job("complex_demo", metadata)
         job_id = job["job_id"]
         try:
@@ -346,6 +408,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
                 settings, jobs, "complex_demo", job_id, rgb, depth, camera, world_ee
             )
             input_dir = jobs.job_dir("complex_demo", job_id) / "inputs"
+            if reference is not None:
+                write_json(input_dir / "table_plane_reference.json", reference)
             validate_inputs(
                 SimpleNamespace(
                     rgb=str(input_dir / "rgb.png"),
@@ -356,6 +420,10 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
                     capture_id=capture_id,
                     requested_objects_json=requested_objects,
                     requested_affordance_regions_json=requested_affordance_regions,
+                    minimum_dropper_size_ratio=ratio,
+                    table_plane_reference=str(input_dir / "table_plane_reference.json")
+                    if reference is not None
+                    else None,
                     output=None,
                 )
             )
@@ -387,10 +455,14 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
     ) -> HTMLResponse:
         try:
             normalized_job_id = str(uuid.UUID(job_id))
-            jobs.get("complex_demo", normalized_job_id)
+            job = jobs.get("complex_demo", normalized_job_id)
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=404, detail="Job not found") from exc
-        return HTMLResponse(_manual_affordance_ui_html(normalized_job_id))
+        return HTMLResponse(
+            _manual_affordance_ui_html(
+                normalized_job_id, job["metadata"]["requested_objects"]
+            )
+        )
 
     @app.get("/v1/complex-demo/jobs/{job_id}/manual-affordances")
     async def get_manual_affordance_context(
@@ -406,7 +478,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="Job is missing inputs/rgb.png")
         with PILImage.open(rgb_path) as image:
             width, height = image.size
-        missing = _manual_resume_prerequisites(job_dir)
+        objects = job["metadata"]["requested_objects"]
+        missing = _manual_resume_prerequisites(job_dir, objects)
         return {
             "job_id": job_id,
             "state": job.get("state"),
@@ -416,12 +489,12 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             "image": {"width": width, "height": height},
             "required_points": [
                 {"object": object_name, "region": region_name}
-                for object_name, region_name in MANUAL_AFFORDANCE_POINT_PATHS
+                for object_name, region_name in region_pairs(objects)
             ],
             "current_points": job.get("metadata", {}).get("manual_affordance_points"),
             "images": {
                 kind: f"/v1/complex-demo/jobs/{job_id}/manual-affordances/image/{kind}"
-                for kind in ("rgb", "wide_mouth_bottle", "beaker", "dropper")
+                for kind in ("rgb", *objects)
             },
             "ui": f"/v1/complex-demo/jobs/{job_id}/manual-affordances/ui",
         }
@@ -434,29 +507,22 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         jobs: JobManager = Depends(manager),
     ) -> FileResponse:
         try:
-            jobs.get("complex_demo", job_id)
+            job = jobs.get("complex_demo", job_id)
             job_dir = jobs.job_dir("complex_demo", job_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Job not found") from exc
-        paths = {
-            "rgb": job_dir / "inputs" / "rgb.png",
-            "wide_mouth_bottle": job_dir
-            / "output"
-            / "00_segmentation"
-            / "wide_mouth_bottle"
-            / "overlay.png",
-            "beaker": job_dir / "output" / "00_segmentation" / "beaker" / "overlay.png",
-            "dropper": job_dir
-            / "output"
-            / "00_segmentation"
-            / "dropper"
-            / "overlay.png",
-        }
+        paths = {"rgb": job_dir / "inputs/rgb.png"}
+        paths.update(
+            {
+                name: job_dir / "output/00_segmentation" / name / "overlay.png"
+                for name in job["metadata"]["requested_objects"]
+            }
+        )
         path = paths.get(kind)
         if path is None:
             raise HTTPException(
                 status_code=400,
-                detail="kind must be rgb, wide_mouth_bottle, beaker, or dropper",
+                detail=f"kind must be one of {list(paths)}",
             )
         if not path.is_file():
             raise HTTPException(
@@ -483,7 +549,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
                 status_code=409,
                 detail=f"Job state is {job.get('state')}; only failed/interrupted jobs can resume",
             )
-        missing = _manual_resume_prerequisites(job_dir)
+        objects = job["metadata"]["requested_objects"]
+        missing = _manual_resume_prerequisites(job_dir, objects)
         if missing:
             raise HTTPException(
                 status_code=409,
@@ -494,7 +561,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             )
         with PILImage.open(job_dir / "inputs" / "rgb.png") as image:
             width, height = image.size
-        points = _normalize_manual_affordance_points(payload, width, height)
+        points = _normalize_manual_affordance_points(payload, width, height, objects)
         write_json(job_dir / "inputs" / "manual_affordance_points.json", points)
         try:
             queued = jobs.resume_complex_with_manual_affordances(job_id, points)
@@ -538,7 +605,9 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             job_dir = jobs.job_dir("complex_demo", job_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Job not found") from exc
-        if job["state"] != "completed":
+        if job["state"] != "completed" and not (
+            scope == "all" and job["state"] in {"failed", "interrupted"}
+        ):
             raise HTTPException(status_code=409, detail=f"Job state is {job['state']}")
         bundle = build_complex_bundle(job_dir, scope)
         return FileResponse(

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Replay a saved capture through the real upload, inference and download flow."""
+
 from __future__ import annotations
 
 import argparse
@@ -22,6 +23,7 @@ from language_affordance_grasp.api.contracts import validate_complex_result
 from language_affordance_grasp.config import PROJECT_ROOT
 from language_affordance_grasp.pipeline.runner import check_gpu
 from language_affordance_grasp.utils import write_json
+from language_affordance_grasp.table_reference import load_reference, parse_reference
 
 
 def main():
@@ -30,15 +32,24 @@ def main():
     parser.add_argument("--destination", required=True, type=Path)
     parser.add_argument("--calibration", required=True, type=Path)
     parser.add_argument("--gpu", default="6")
+    parser.add_argument("--table-plane-reference", type=Path)
+    parser.add_argument("--download-all", action="store_true")
     args = parser.parse_args()
     args.source = args.source.resolve()
     args.destination = args.destination.resolve()
     args.destination.mkdir(parents=True, exist_ok=False)
     source = json.loads((args.source / "status.json").read_text())
-    metadata = source["metadata"]
-    assert not metadata.get(
-        "manual_affordance_points"
-    ), "Verification must use model-predicted regions"
+    metadata = dict(source["metadata"])
+    reference = (
+        load_reference(args.table_plane_reference)
+        if args.table_plane_reference
+        else parse_reference(metadata.get("table_plane_reference"))
+    )
+    if reference is not None:
+        metadata["table_plane_reference"] = reference
+    assert not metadata.get("manual_affordance_points"), (
+        "Verification must use model-predicted regions"
+    )
     # Explicitly prevent a cached mesh or legacy parameter override from masking a failure.
     os.environ.pop("LAG_SAM3D_CACHED_MESH_DIR", None)
     os.environ["LAG_FORCE_GPU"] = args.gpu
@@ -89,6 +100,18 @@ def main():
                     capture_id=metadata["capture_id"],
                     depth_scale=str(metadata["depth_scale"]),
                     gpu=args.gpu,
+                    requested_objects=json.dumps(metadata["requested_objects"]),
+                    requested_affordance_regions=json.dumps(
+                        metadata["requested_affordance_regions"]
+                    ),
+                    minimum_dropper_size_ratio=str(
+                        metadata.get("minimum_dropper_size_ratio", 1.10)
+                    ),
+                    **(
+                        {"table_plane_reference": json.dumps(reference)}
+                        if reference is not None
+                        else {}
+                    ),
                 ),
             )
             assert response.status_code == 202, response.text
@@ -133,6 +156,7 @@ def main():
             )
             assert response.status_code == 200, response.text
             result = response.json()
+            write_json(args.destination / "result.json", result)
             validate_complex_result(job_dir / "output", result, job_id, metadata)
             objects = {}
             for name, item in result["objects"].items():
@@ -180,10 +204,9 @@ def main():
                 .read_text()
                 .splitlines()
             ]
-            assert (
-                sum(r["stage"] == "sam3d_inference" and r["succeeded"] for r in timings)
-                == 3
-            )
+            assert sum(
+                r["stage"] == "sam3d_inference" and r["succeeded"] for r in timings
+            ) == len(metadata["requested_objects"])
             response = client.get(
                 f"/v1/complex-demo/jobs/{job_id}/bundle", headers=headers
             )
@@ -199,6 +222,28 @@ def main():
                         hashlib.sha256(archive.read(entry["path"])).hexdigest()
                         == entry["sha256"]
                     )
+            if args.download_all:
+                all_response = client.get(
+                    f"/v1/complex-demo/jobs/{job_id}/bundle?scope=all", headers=headers
+                )
+                assert all_response.status_code == 200, all_response.text
+                all_path = args.destination / "all_bundle.zip"
+                all_path.write_bytes(all_response.content)
+                with zipfile.ZipFile(io.BytesIO(all_response.content)) as archive:
+                    assert archive.testzip() is None
+                    assert json.loads(archive.read("result.json")) == result
+                    if reference is not None:
+                        assert (
+                            json.loads(
+                                archive.read("inputs/table_plane_reference.json")
+                            )
+                            == reference
+                        )
+                record.update(
+                    all_bundle_status=200,
+                    all_bundle_path=str(all_path),
+                    table_plane_reference=result.get("table_plane_reference"),
+                )
             seconds = lambda a, b: (
                 datetime.fromisoformat(job[b]) - datetime.fromisoformat(job[a])
             ).total_seconds()

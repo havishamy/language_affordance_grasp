@@ -15,8 +15,14 @@ import sys
 import time
 
 from language_affordance_grasp.export import export_combined_mesh_and_point_cloud
-
-OBJECTS = ("wide_mouth_bottle", "beaker", "dropper")
+from language_affordance_grasp.instances import (
+    SINGLE_OBJECTS,
+    INSTANCE_SEEDS,
+    object_class,
+    affordances_for,
+)
+from language_affordance_grasp.validation import validate_request_shape
+from language_affordance_grasp.table_reference import load_reference, plane_in_camera
 
 
 class Timings:
@@ -84,11 +90,39 @@ def run_reconstructions(args):
     from language_affordance_grasp.utils import write_json
 
     root = Path(args.output_dir)
+    objects = json.loads(
+        getattr(args, "requested_objects_json", json.dumps(SINGLE_OBJECTS))
+    )
+    validate_request_shape(objects, affordances_for(objects))
     repo = Path(args.repo).resolve()
     timings = Timings(root)
     obj = ""
     stage = "sam3d_model_load"
     try:
+        reference = load_reference(getattr(args, "table_plane_reference", None))
+        world_from_sam3d = None
+        if reference is not None:
+            from language_affordance_grasp.geometry import (
+                resolve_world_from_opencv_camera,
+                SAM3D_TO_OPENCV,
+            )
+
+            world_from_opencv, _ = resolve_world_from_opencv_camera(
+                args.calibration, args.world_ee
+            )
+            world_from_sam3d = world_from_opencv @ SAM3D_TO_OPENCV
+            normal, offset = plane_in_camera(world_from_sam3d, reference)
+            write_json(root / "run_inputs/table_plane_reference.json", reference)
+            write_json(
+                root / "run_inputs/table_plane_camera.json",
+                dict(
+                    source="base_reference",
+                    frame="sam3d_camera",
+                    normal=normal.tolist(),
+                    offset_m=offset,
+                    T_world_from_sam3d=world_from_sam3d.tolist(),
+                ),
+            )
         refinement_profile = load_profile(
             args.refinement_config, args.refinement_profile
         )
@@ -111,7 +145,8 @@ def run_reconstructions(args):
         depth = recovery.load_depth_image(args.depth, depth_scale=args.depth_scale)
         intrinsics = recovery.load_intrinsics(args.intrinsics)
         table = recovery.load_binary_mask(args.table_mask) if args.table_mask else None
-        for obj, seed in zip(OBJECTS, (44, 43, 42)):
+        for obj in objects:
+            seed = INSTANCE_SEEDS[obj]
             output = root / "02_sam3d" / obj
             output.mkdir(parents=True, exist_ok=True)
             mask = recovery.load_binary_mask(
@@ -156,7 +191,9 @@ def run_reconstructions(args):
                     device=args.device,
                     fill_holes=False,
                     smooth_iters=0,
-                    **refinement_kwargs(refinement_profile, obj),
+                    table_plane_reference=reference,
+                    world_from_camera=world_from_sam3d,
+                    **refinement_kwargs(refinement_profile, object_class(obj)),
                 )
             stage = "reconstruction_export"
             with timings.measure(stage, obj):
@@ -171,6 +208,9 @@ def run_reconstructions(args):
                 payload = json.loads(pose_path.read_text())
                 payload.update(combined)
                 payload["refinement_profile"] = refinement_profile["name"]
+                payload.update(
+                    instance_id=obj, object_class=object_class(obj), inference_seed=seed
+                )
                 payload["raw_generator_mesh"] = str(output / "sam3d_raw_generator.glb")
                 payload["model_source"] = (
                     "cached_generator_mesh" if inference is None else "sam3d_inference"
@@ -196,9 +236,13 @@ def main():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--depth-scale", type=float, default=0.001)
     parser.add_argument("--table-mask", default="")
+    parser.add_argument("--table-plane-reference")
+    parser.add_argument("--calibration")
+    parser.add_argument("--world-ee")
     parser.add_argument("--refinement-config")
     parser.add_argument("--refinement-profile", default="selected")
     parser.add_argument("--cached-mesh-dir")
+    parser.add_argument("--requested-objects-json", default=json.dumps(SINGLE_OBJECTS))
     args = parser.parse_args()
     run_reconstructions(args)
 

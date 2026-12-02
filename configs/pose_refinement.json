@@ -1,6 +1,6 @@
 {
-  "name": "contact_lift5_centerline_both_directions_final_iou",
-  "version": 5,
+  "name": "contact_lift5_support_centerline_both_directions_soft_support",
+  "version": 6,
   "parameters": {
     "render_min_size": 384,
     "optimize_steps": 80,
@@ -25,13 +25,19 @@
       "contact_weight": 5000.0,
       "penetration_tail_weight": 200.0,
       "lift_reg_weight": 0.05,
-      "axis_method": "slice_centerline",
+      "axis_method": "support_centerline",
       "axis_direction_policy": "audit_geometry",
       "direction_search": "optimize_both",
-      "direction_choice": "final_iou",
+      "direction_choice": "support_tiebreak",
       "forced_axis_sign": 0,
       "initial_yaw_count": 1
     }
+  },
+  "axis_selection": {
+    "method": "support_centerline",
+    "selection": "Correct a centerline conflicting with a compact one-sided support cap; retain the previous centerline when aligned, missing evidence, or competing axes",
+    "failure_policy": "No new rejection or minimum-IoU gate; fall back to the existing centerline",
+    "direction_selection": "Independently optimize both directions; prefer validated support only within 0.03 of the highest IoU, otherwise retain highest IoU; missing support never rejects a solution"
   },
   "parameter_selection": {
     "study": "pose_optimizer_study_20261118",
@@ -44,9 +50,9 @@
     "metric_scope": "original-resolution mask fit and table constraints; no metric pose ground truth"
   },
   "orientation_correction": {
-    "status": "GPU4 replay passed on the failed 2026-11-19 capture using its saved frontend and generator meshes; support geometry is diagnostic only",
+    "status": "Support geometry is a soft tie-break for near-equal IoU directions, with highest-IoU fallback",
     "both_directions_independently_optimized": true,
-    "selection": "highest final original-resolution IoU after independently optimizing both directions; no support-geometry gate or object-specific rules",
+    "selection": "highest final original-resolution IoU after independently optimizing both directions; reliable support may break a tie within 0.03 IoU; no new rejection or object-specific rules",
     "gpu_performance_validated": false,
     "repair_verification": "runs/final_iou_repair_20261119/verification.json"
   },

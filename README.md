@@ -1,8 +1,8 @@
 # Qwen SAM2 SAM3D 实验项目
 
-使用 Qwen3-VL 定位三个器皿及四个交互部位，SAM2 生成实例与部位 mask，SAM3D 重建几何，再通过深度、桌面和轮廓约束恢复尺度位姿，输出世界坐标下的模型和交互区域。
+使用 Qwen3-VL 定位请求中的三个或四个器皿及其交互部位，SAM2 生成实例与部位 mask，SAM3D 重建几何，再通过深度、桌面和轮廓约束恢复尺度位姿，输出世界坐标下的模型和交互区域。
 
-支持广口瓶、烧杯和滴瓶，交互区域分别为瓶盖、瓶身、杯口和胶头。当前运行入口仅包含这条三物体流程，以及人工部位恢复接口。
+支持广口瓶、烧杯和一个或两个滴瓶，交互区域分别为瓶盖、瓶身、杯口和胶头。服务器只做感知，提供解算及人工部位恢复接口。
 
 ## 项目结构
 
@@ -47,9 +47,11 @@
   --output-dir runs/capture_001
 ```
 
-添加 `--dry-run` 可查看两个模型进程的命令。Qwen/SAM2 进程结束、释放显存后，才启动 SAM3D 进程；三个物体共用一次 SAM3D 模型加载。
+添加 `--dry-run` 可查看两个模型进程的命令。Qwen/SAM2 进程结束、释放显存后，才启动 SAM3D 进程；请求中的物体共用一次 SAM3D 模型加载，各实例独立生成与恢复位姿。
 
 `configs/default.yaml` 中的相对路径均相对于项目根目录解析。已验证的提示词、位姿参数和投影参数随代码保存；运行产物中保存配置及计时记录。
+
+默认位姿配置 v6 使用 `support_centerline`：当中心线与清楚的支撑平面冲突时，用该平面重新估计轴；已对齐、缺少平面或候选相互矛盾时保留原中心线。为容纳空心器皿的厚杯底与重建噪声，选轴允许少量点落在平面另一侧。该规则对全部物体统一生效，不使用物体名称选轴，也不增加硬性失败条件。两个正反方向仍独立优化，仅在最终 IoU 相差不超过 0.03 且支撑方向证据可靠时优先朝上；其余情况继续选择最高 IoU。
 
 ## API
 
@@ -60,6 +62,68 @@
 ```
 
 默认监听 `127.0.0.1:8000`。保留 `/v1/complex-demo/jobs` 的上传、状态、结果、下载及人工部位恢复接口，支持现有三物体客户端。请求使用 `Authorization: Bearer <token>`。
+
+双滴瓶沿用同一接口和四个文件字段；由以下两个表单 JSON 字段选择四物体解算：
+
+```json
+{
+  "requested_objects": ["wide_mouth_bottle", "beaker", "dropper_a", "dropper_b"],
+  "requested_affordance_regions": {
+    "wide_mouth_bottle": ["stopper", "body_grasp"],
+    "beaker": ["mouth"],
+    "dropper_a": ["bulb"],
+    "dropper_b": ["bulb"]
+  },
+  "minimum_dropper_size_ratio": 1.10
+}
+```
+
+JSON 数组/对象需作为表单字段的 JSON 字符串发送，`minimum_dropper_size_ratio` 是有限且大于 1 的表单数值。省略两个请求字段或显式传入旧三物体及其区域时，仍执行原单滴瓶流程。四物体请求不会降级为三物体。
+
+`dropper_a/b` 是中性实例 ID，`object_class` 都为 `dropper`。两个模型恢复尺度并导出后，读取各自 `models/{id}_world.ply` 的实际米制顶点，以 float64 计算协方差 PCA，取主轴投影的 1%～99% 分位跨度之积，写入 `dropper_size_ranking`。只有体积代理比达到请求阈值才返回 small/large；该值不代表液体容量。颜色、位置、检测顺序、像素框和 canonical scale 均不参与角色分配。
+
+缺失、重复、退化、大小接近或错误产物引用会使任务失败，错误见任务状态和 `failure.json`，大小诊断见 `dropper_size_ranking.json`。失败或中断任务也可下载 `bundle?scope=all` 调试包，`result` 仍仅对完成任务开放。双实例产物始终保留各自 a/b 路径；总场景为 `models/four_object_scene_world.ply/.glb`，可使用 `artifacts.scene_world_ply/glb` 获取通用引用。旧三物体场景名及旧引用保持兼容。
+
+重启服务时先在原服务终端按 Ctrl+C，或执行 `kill -TERM <当前API进程PID>`，再运行 `./scripts/start_api.sh`。启动脚本读取现有 `.env.local`；手眼标定、单位和 tool0 位姿约定沿用原配置。
+
+### 桌面初始化参考
+
+`POST /v1/complex-demo/jobs` 正式声明可选 multipart 文本字段 `table_plane_reference`。其 JSON 字符串格式见 [examples/table_plane_reference.json](examples/table_plane_reference.json)，当前只接受 base 坐标系、米制、法向 `[0,0,1]`、偏移 0 和仅在初始化中平移 Z 的完整约定。
+
+- **省略字段**：沿用原 depth 桌面 RANSAC 拟合及底部深度锚点。
+- **传入合法 base 参考**：通过既有手眼标定和内部相机基转换表示同一 base z=0 平面，使用底沿射线与已知平面的交点；此分支不拟合 depth 桌面，也不执行底部深度搜索。depth 文件仍保留给原观测点云和导出链路。
+- 显式空字符串、重复字段、错误 JSON 或不符合约定的请求返回 400/422，不会静默回退。
+
+参考参数随每个任务保存为 `inputs/table_plane_reference.json`，经 worker 和重建子进程传递。每个完整物体的方向、初始尺度确定后、最终优化开始前，在 base 中执行 `delta_z = -min((R0 @ (scale * vertices) + t0).z)`，仅更新初始平移 Z，再转换回原求解相机基。新增步骤内 XY、旋转、尺度及 canonical 顶点不变；没有解算后整景变换、外参补偿或实物尺寸替换。
+
+结果顶层 `table_plane_reference` 原样包含请求约定，并回传 `applied: true` 和每个物体的初始化前后矩阵、尺度、支撑最小 Z。审计来自实际初始化，独立于最终优化位姿；后续正常优化仍会改变其参数，因此不承诺最终网格最低点恰为 z=0。未请求 base 的旧结果不附加该回执。
+
+可使用以下命令安全重启本目录的 API 和内置 worker。脚本会拒绝打断未完成任务，重启后检查认证健康接口及 OpenAPI 字段，并保存 `runs/api_restart_verification.json`：
+
+```bash
+./scripts/restart_api.sh --check
+./scripts/restart_api.sh
+```
+
+已保存采集的真实 base 初始化验证（不控制机械臂）：
+
+```bash
+./scripts/verify_experiment.sh --source /path/to/saved_job \
+  --destination /path/to/new_verification \
+  --calibration configs/calibration.local.json --gpu 6 \
+  --table-plane-reference examples/table_plane_reference.json --download-all
+```
+
+`scripts/replay_postprocessing.py --reconstruct --gpu 6 --table-plane-reference examples/table_plane_reference.json` 可复用保存的实例、部位及生成网格，重新运行真实位姿初始化/优化；省略 `--reconstruct` 仍只做后处理，不能更换初始化参考。验收范围和四物体真实采集的投影失败记录见 [验收说明](docs/validation.md)。
+
+无需图片、权重或 GPU 的四物体接口模拟验收：
+
+```bash
+PYTHONPATH=src .venvs/sam3d/bin/python scripts/verify_dual_dropper.py \
+  --destination /tmp/dual_dropper_demo
+```
+
+输出包含 `result.json`、`all_bundle.zip` 和 `verification.json`。模拟只替换神经网络和位姿求解，实际运行请求校验、实例编排、投影、米制导出、大小排序、结果校验与 ZIP 下载；不能代替真实双滴瓶的感知精度验证。测试集还覆盖反向大小、左右交换、透视造成像素框大小反转、scale 反序、错误与旧请求兼容。
 
 ## 验证完整解算
 
@@ -73,7 +137,7 @@
   --gpu 6
 ```
 
-验证器禁用缓存 mesh 和人工点，检查三个生成模型、四组非空世界坐标点、变换矩阵、代码加载位置，以及 ZIP 中每个文件的哈希。结果保存在 `verification.json`，`passed: true` 表示该次完整验证通过。
+验证器沿用源任务的三/四物体请求，禁用缓存 mesh 和人工点，检查对应生成模型、非空世界坐标点、变换矩阵、代码加载位置，以及 ZIP 中每个文件的哈希。结果保存在 `verification.json`，`passed: true` 表示该次完整验证通过。
 
 本次重构的两组 GPU6 完整实验均通过，解算耗时为 147.81 秒和 140.96 秒。数值差异、方向稳定性边界和回退检查见 [验收记录](docs/validation.md)。
 

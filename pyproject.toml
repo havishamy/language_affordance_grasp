@@ -3,7 +3,7 @@ name = "language-affordance-grasp"
 version = "0.2.0"
 description = "Qwen grounding, SAM2 segmentation and SAM3D pose reconstruction."
 requires-python = ">=3.11"
-dependencies = ["numpy", "Pillow", "PyYAML", "trimesh", "fastapi>=0.121", "python-multipart>=0.0.20", "uvicorn>=0.38"]
+dependencies = ["numpy", "scipy", "Pillow", "PyYAML", "trimesh", "fastapi>=0.121", "python-multipart>=0.0.20", "uvicorn>=0.38"]
 
 [project.optional-dependencies]
 test = ["httpx", "pytest"]

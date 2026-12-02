@@ -101,6 +101,7 @@ def validate_parameters(parameters):
                 "surface_pca",
                 "trimmed_pca",
                 "slice_centerline",
+                "support_centerline",
                 "support_plane",
                 "consensus",
             ):
@@ -112,7 +113,7 @@ def validate_parameters(parameters):
             if value not in ("initial_only", "optimize_both"):
                 raise ValueError("Unknown direction_search")
         elif key == "direction_choice":
-            if value not in ("final_iou", "validated_final_iou"):
+            if value not in ("final_iou", "validated_final_iou", "support_tiebreak"):
                 raise ValueError("Unknown direction_choice")
         elif key == "forced_axis_sign":
             if value not in (-1, 0, 1):
@@ -178,6 +179,8 @@ def load_profile(path=None, mode="selected"):
 
 
 def refinement_kwargs(profile, obj=None):
+    if obj in ("dropper_a", "dropper_b"):
+        obj = "dropper"
     values = {**LEGACY_PARAMETERS, **profile["parameters"]}
     overrides = profile.get("object_overrides", {}).get(obj, {})
     if {

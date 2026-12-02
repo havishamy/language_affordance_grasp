@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from .contracts import COMPLEX_REQUIRED_ARTIFACTS, _safe_output_artifact
+from .contracts import required_artifacts, _safe_output_artifact
 from language_affordance_grasp.utils import utc_now, write_json
 
 
@@ -82,7 +82,8 @@ def build_complex_bundle(job_dir: Path, scope: str) -> Path:
             pass
     selected: list[tuple[Path, str]] = []
     if scope == "results":
-        for relative in COMPLEX_REQUIRED_ARTIFACTS:
+        result = json.loads((output_dir / "result.json").read_text())
+        for relative in required_artifacts(result["requested_objects"]):
             path = _safe_output_artifact(output_dir, relative)
             if not path.is_file():
                 if legacy_bundle_available:

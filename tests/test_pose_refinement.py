@@ -12,13 +12,13 @@ from language_affordance_grasp.pose.refinement import (
 
 
 class RefinementProfileTests(unittest.TestCase):
-    def test_default_optimizes_both_directions_and_selects_final_iou(self):
+    def test_default_optimizes_both_directions_with_soft_support_tiebreak(self):
         profile = load_profile()
         for obj in ("wide_mouth_bottle", "beaker", "dropper"):
             options = refinement_kwargs(profile, obj)["refinement_options"]
             self.assertEqual(options["direction_search"], "optimize_both")
             self.assertEqual(options["forced_axis_sign"], 0)
-            self.assertEqual(options["direction_choice"], "final_iou")
+            self.assertEqual(options["direction_choice"], "support_tiebreak")
             self.assertEqual(options["axis_direction_policy"], "audit_geometry")
 
     def test_legacy_is_unchanged_when_selected_file_is_supplied(self):

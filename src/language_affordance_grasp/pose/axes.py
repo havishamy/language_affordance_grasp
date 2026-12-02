@@ -13,6 +13,7 @@ METHODS = (
     "surface_pca",
     "trimmed_pca",
     "slice_centerline",
+    "support_centerline",
     "support_plane",
     "consensus",
 )
@@ -113,7 +114,9 @@ def centerline(points, seed):
     )
 
 
-def support_axis(points, fallback_axis):
+def support_axis(
+    points, fallback_axis, *, min_surface_fraction=0.025, min_one_side_fraction=0.97
+):
     import open3d as o3d
 
     center = points.mean(0)
@@ -138,7 +141,11 @@ def support_axis(points, fallback_axis):
         signed = normalized @ n + d
         side = float(max((signed >= -0.005).mean(), (signed <= 0.005).mean()))
         fraction = len(patch) / len(points)
-        if fraction >= 0.025 and roundness >= 0.35 and side >= 0.97:
+        if (
+            fraction >= min_surface_fraction
+            and roundness >= 0.35
+            and side >= min_one_side_fraction
+        ):
             candidates.append(
                 {
                     "axis": canonical(n).tolist(),
@@ -218,8 +225,118 @@ def support_direction_evidence(vertices, faces, main_axis):
     }
 
 
+def support_centerline(points, seed):
+    """Correct a lateral PCA line from a support cap, with a soft fallback.
+
+    Agreement preserves the existing line exactly. Missing or competing planar
+    evidence keeps that line too; uncertainty never rejects an otherwise valid
+    reconstruction. Opposing caps count as the same undirected axis.
+    """
+    line, origin, line_info = centerline(points, seed)
+    info = {"baseline_centerline": line_info, "baseline_direction": line.tolist()}
+    try:
+        planar, _, plane_info = support_axis(
+            # Hollow/thick floors can leave a small tail below the fitted cap.
+            # Axis evidence may tolerate that; directed support auditing keeps
+            # its original, stricter thresholds.
+            points,
+            seed,
+            min_surface_fraction=0.015,
+            min_one_side_fraction=0.90,
+        )
+    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+        info.update(
+            selection_reason="support fit unavailable; retained centerline",
+            support_fit_error=str(exc),
+            effective_method="slice_centerline",
+        )
+        return line, origin, info
+    info["support_planes"] = plane_info
+    candidates = plane_info.get("planar_candidates", [])
+    if not candidates:
+        info.update(
+            selection_reason="no support cap; retained centerline",
+            effective_method="slice_centerline",
+        )
+        return line, origin, info
+
+    chosen = plane_info["selected_plane"]
+    # Do not turn an arbitrary face of a box into a privileged axis. Planes at
+    # the two ends of a cylinder are not conflicting evidence.
+    competing = [
+        c for c in candidates if abs(unit(c["axis"]) @ planar) < np.cos(np.radians(20))
+    ]
+    if any(c["score"] >= 0.8 * chosen["score"] for c in competing):
+        info.update(
+            selection_reason="competing support axes; retained centerline",
+            effective_method="slice_centerline",
+        )
+        return line, origin, info
+    angle = float(np.degrees(np.arccos(np.clip(abs(line @ planar), 0, 1))))
+    info["baseline_support_angle_deg"] = angle
+    if angle <= 15:
+        info.update(
+            selection_reason="centerline agrees with support cap",
+            effective_method="slice_centerline",
+        )
+        return line, origin, info
+
+    corrected, corrected_origin, corrected_info = centerline(points, planar)
+    corrected_angle = float(
+        np.degrees(np.arccos(np.clip(abs(corrected @ planar), 0, 1)))
+    )
+    info.update(
+        support_seeded_centerline=corrected_info,
+        corrected_support_angle_deg=corrected_angle,
+        selection_reason="support cap corrected a conflicting PCA centerline",
+    )
+    if corrected_angle <= 15:
+        info["effective_method"] = "support_seeded_centerline"
+        return corrected, corrected_origin, info
+    # A short/asymmetric mesh can bend its slice centers even with the correct
+    # seed. Keep the detected cap normal rather than returning to a lateral axis.
+    info["effective_method"] = "support_plane"
+    return planar, np.median(points, axis=0), info
+
+
 def directed_support_alignment(rotation, inward_normal, target_normal):
     return float(unit(np.asarray(rotation) @ unit(inward_normal)) @ unit(target_normal))
+
+
+def choose_direction_index(candidates, policy="final_iou", support_iou_tolerance=0.03):
+    """Use reliable support only to break a near-IoU tie, never as a new gate."""
+    successful = [
+        i
+        for i, item in enumerate(candidates)
+        if item.get("succeeded", True) and np.isfinite(item["final_fullres_iou"])
+    ]
+    if not successful:
+        raise ValueError("Both axis directions failed")
+    highest = max(successful, key=lambda i: candidates[i]["final_fullres_iou"])
+    supported = [
+        i
+        for i in successful
+        if (candidates[i].get("orientation_validation") or {}).get("valid") is True
+    ]
+    if policy == "final_iou":
+        return highest
+    if policy == "validated_final_iou":
+        if not supported:
+            raise ValueError("No direction has validated support geometry")
+        return max(supported, key=lambda i: candidates[i]["final_fullres_iou"])
+    if policy != "support_tiebreak":
+        raise ValueError(f"Unknown direction selection policy: {policy}")
+    close = [
+        i
+        for i in supported
+        if candidates[i]["final_fullres_iou"]
+        >= candidates[highest]["final_fullres_iou"] - support_iou_tolerance
+    ]
+    return (
+        max(close, key=lambda i: candidates[i]["final_fullres_iou"])
+        if close
+        else highest
+    )
 
 
 def estimate_geometry_axis(
@@ -260,6 +377,10 @@ def estimate_geometry_axis(
             axis, origin, extra = centerline(points, surface_axis)
             diagnostics.update(extra)
             effective = extra.get("effective_method", method)
+        elif method == "support_centerline":
+            axis, origin, extra = support_centerline(points, surface_axis)
+            diagnostics.update(extra)
+            effective = extra["effective_method"]
         elif method == "support_plane":
             axis, origin, extra = support_axis(points, surface_axis)
             diagnostics.update(extra)
