@@ -221,12 +221,12 @@ def validate_affordance(args: argparse.Namespace) -> dict[str, Any]:
     if args.region == "stopper":
         desired[int(round(y_min + 0.30 * (y_max - y_min))) :, :] = False
     elif args.region == "mouth":
-        desired[int(round(y_min + 0.25 * (y_max - y_min))) :, :] = False
+        desired[int(round(y_min + 0.30 * (y_max - y_min))) :, :] = False
     elif args.region == "bulb":
         desired[int(round(y_min + 0.45 * (y_max - y_min))) :, :] = False
     elif args.region == "body_grasp":
         desired[: int(round(y_min + 0.30 * (y_max - y_min))), :] = False
-        desired[int(round(y_min + 0.80 * (y_max - y_min))) :, :] = False
+        desired[int(round(y_min + 0.85 * (y_max - y_min))) :, :] = False
     target_peak = float(heatmap[target].max())
     other_peak = float(heatmap[other].max()) if np.any(other) else 0.0
     valid = bool(target[y_peak, x_peak] and desired[y_peak, x_peak] and target_peak > other_peak)
@@ -560,6 +560,8 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
                 scale = float(pose["uniform_scale"])
                 rotation = quaternion_wxyz_to_matrix(pose["rotation_quaternion_wxyz"])
                 translation = np.asarray(pose["translation_pytorch3d"], dtype=np.float64)
+                # Support geometry is diagnostic; final silhouette IoU selects
+                # the direction, including when support evidence is absent.
             except Exception as exc:
                 raise ContractError(
                     "model_export", "INVALID_MODEL_POSE", f"Invalid mesh or pose for {object_name}: {exc}", object_name
@@ -615,6 +617,25 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
                 ),
                 "affordance_regions": {},
             }
+            if pose.get("main_axis_camera") is not None and pose.get("main_axis_origin_camera") is not None:
+                camera_axis = np.asarray(pose["main_axis_camera"], dtype=np.float64)
+                camera_origin = np.asarray(pose["main_axis_origin_camera"], dtype=np.float64)
+                if camera_axis.shape != (3,) or camera_origin.shape != (3,) or not np.isfinite([camera_axis, camera_origin]).all() or np.linalg.norm(camera_axis) < 1e-8:
+                    raise ContractError("model_export", "INVALID_MODEL_AXIS", "Invalid model axis line", object_name)
+                axis_world = world_from_sam3d[:3, :3] @ camera_axis
+                axis_world /= np.linalg.norm(axis_world)
+                axis_origin_world = transform_points(camera_origin[None], world_from_sam3d)[0]
+                projected = (world_points - axis_origin_world) @ axis_world
+                axis_points = axis_origin_world + np.linspace(projected.min(), projected.max(), 80)[:, None] * axis_world
+                axis_artifact = Path("models") / f"{object_name}_main_axis_world.ply"
+                export_point_cloud(output_dir / axis_artifact, axis_points, np.asarray([255, 40, 40]))
+                object_payload.update(main_axis_world=axis_world.tolist(),
+                    main_axis_origin_world=axis_origin_world.tolist(),
+                    main_axis_world_artifact=axis_artifact.as_posix(),
+                    axis_estimation=pose.get("axis_estimation"),
+                    main_axis_definition="Geometry-derived undirected line shared by the mesh and its model point cloud")
+                if pose.get("orientation_validation") is not None:
+                    object_payload["orientation_validation"] = pose["orientation_validation"]
             for requested_region in regions.get(object_name, []):
                 camera_region, region_scores = load_region(
                     Path(region_inputs[(object_name, requested_region)]), object_name, requested_region
@@ -678,6 +699,13 @@ def export_results(args: argparse.Namespace) -> dict[str, Any]:
                 "T_world_from_sam3d": world_from_sam3d.tolist(),
             },
         }
+        perception_path = output_dir / "perception.json"
+        if perception_path.is_file():
+            perception = json.loads(perception_path.read_text(encoding="utf-8"))
+            payload["perception"] = {key: perception[key] for key in (
+                "backend", "qwen_model", "quantization", "sam_checkpoint", "region_representation", "object_prompt_version"
+            ) if key in perception}
+            payload["artifacts"]["perception_metadata"] = "perception.json"
         write_json(output_dir / "result.json", payload)
         if failure_path.exists():
             failure_path.unlink()

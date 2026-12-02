@@ -23,6 +23,10 @@ export PYTHONPATH="$LAG_REPO/src"
 export LAG_TITRATION_RUN_ROOT="${LAG_TITRATION_RUN_ROOT:-${LAG_API_RUN_ROOT:-$LAG_REPO/runs/api_jobs}}"
 export LAG_COMPLEX_DEMO_RUN_ROOT="${LAG_COMPLEX_DEMO_RUN_ROOT:-$LAG_REPO/runs/complex_demo_jobs}"
 export LAG_STIRRING_RUN_ROOT="${LAG_STIRRING_RUN_ROOT:-$LAG_REPO/runs/stirring_jobs}"
+export LAG_FORCE_GPU="${LAG_FORCE_GPU:-4}"
+export LAG_PERCEPTION_BACKEND="${LAG_PERCEPTION_BACKEND:-qwen_sam}"
+export LAG_QWEN_PYTHON="${LAG_QWEN_PYTHON:-$LAG_REPO/.venvs/qwen-sam/bin/python}"
+export LAG_QWEN_QUANTIZATION="${LAG_QWEN_QUANTIZATION:-nf4}"
 
 cd "$LAG_REPO"
 exec "$LAG_API_PYTHON" -m uvicorn language_affordance_grasp.complex_demo_api:app \

@@ -18,7 +18,8 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
+from PIL import Image as PILImage
 
 from language_affordance_grasp.complex_demo_export import (
     ContractError,
@@ -38,6 +39,13 @@ from language_affordance_grasp.titration_api import (
 
 
 Workflow = Literal["titration", "complex_demo", "stirring"]
+
+MANUAL_AFFORDANCE_POINT_PATHS = (
+    ("wide_mouth_bottle", "stopper"),
+    ("wide_mouth_bottle", "body_grasp"),
+    ("beaker", "mouth"),
+    ("dropper", "bulb"),
+)
 
 
 @dataclass(frozen=True)
@@ -184,6 +192,46 @@ class UnifiedJobManager:
         self._queue.put((workflow, job_id))
         return payload
 
+    def resume_complex_with_manual_affordances(
+        self, job_id: str, points: dict[str, dict[str, list[float]]]
+    ) -> dict[str, Any]:
+        with self._lock:
+            if job_id not in self._jobs["complex_demo"]:
+                raise KeyError(job_id)
+            current = self._jobs["complex_demo"][job_id]
+            if current.get("state") not in {"failed", "interrupted"}:
+                raise ValueError(f"Job state is {current.get('state')}; only failed/interrupted jobs can resume")
+            history = list(current.get("attempt_history", []))
+            history.append(
+                {
+                    "state": current.get("state"),
+                    "started_at": current.get("started_at"),
+                    "failed_at": current.get("failed_at"),
+                    "updated_at": current.get("updated_at"),
+                    "error": current.get("error"),
+                    "command": current.get("command"),
+                }
+            )
+            metadata = dict(current.get("metadata", {}))
+            metadata.update(
+                affordance_source="manual",
+                manual_affordance_points=points,
+                manual_affordance_submitted_at=utc_now(),
+            )
+            current.update(
+                state="queued",
+                updated_at=utc_now(),
+                metadata=metadata,
+                attempt_history=history,
+                error=None,
+                result=None,
+                resumed_at=utc_now(),
+            )
+            self._persist("complex_demo", current)
+            payload = json.loads(json.dumps(current))
+        self._queue.put(("complex_demo", job_id))
+        return payload
+
     def get(self, workflow: Workflow, job_id: str) -> dict[str, Any]:
         with self._lock:
             if job_id not in self._jobs[workflow]:
@@ -278,8 +326,9 @@ class UnifiedJobManager:
             "--depth-scale", str(metadata["depth_scale"]),
             "--output-dir", str(output_dir),
         ]
-        if metadata.get("gpu") is not None:
-            command.extend(["--gpu", str(metadata["gpu"])])
+        gpu = os.environ.get("LAG_FORCE_GPU", metadata.get("gpu"))
+        if gpu is not None:
+            command.extend(["--gpu", str(gpu)])
         self._run_subprocess("titration", job_id, command)
         targets_path = output_dir / "04_targets" / "titration_targets.json"
         if not targets_path.is_file():
@@ -319,8 +368,14 @@ class UnifiedJobManager:
             ),
             "--output-dir", str(output_dir),
         ]
-        if metadata.get("gpu") is not None:
-            command.extend(["--gpu", str(metadata["gpu"])])
+        manual_points = metadata.get("manual_affordance_points")
+        if manual_points is not None:
+            command.extend(
+                ["--manual-affordance-points-json", json.dumps(manual_points, separators=(",", ":"))]
+            )
+        gpu = os.environ.get("LAG_FORCE_GPU", metadata.get("gpu"))
+        if gpu is not None:
+            command.extend(["--gpu", str(gpu)])
         self._run_subprocess("complex_demo", job_id, command)
         result_path = output_dir / "result.json"
         if not result_path.is_file():
@@ -747,6 +802,186 @@ def _validate_common_form(depth_scale: float, gpu: int | None) -> None:
         raise HTTPException(status_code=400, detail="gpu must be a non-negative physical GPU index")
 
 
+def _normalize_manual_affordance_points(
+    payload: Any, width: int, height: int
+) -> dict[str, dict[str, list[float]]]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Manual affordance payload must be a JSON object")
+    normalized: dict[str, dict[str, list[float]]] = {}
+    for object_name, region_name in MANUAL_AFFORDANCE_POINT_PATHS:
+        object_points = payload.get(object_name)
+        point = object_points.get(region_name) if isinstance(object_points, dict) else None
+        if not isinstance(point, list) or len(point) != 2:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{object_name}.{region_name} must be [u, v]",
+            )
+        try:
+            u, v = float(point[0]), float(point[1])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{object_name}.{region_name} must contain numeric coordinates",
+            ) from exc
+        if not math.isfinite(u) or not math.isfinite(v):
+            raise HTTPException(status_code=400, detail=f"{object_name}.{region_name} contains NaN or Inf")
+        if not (0.0 <= u < width and 0.0 <= v < height):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{object_name}.{region_name}={[u, v]} is outside the {width}x{height} image",
+            )
+        normalized.setdefault(object_name, {})[region_name] = [u, v]
+    return normalized
+
+
+def _manual_resume_prerequisites(job_dir: Path) -> list[str]:
+    missing: list[str] = []
+    for relative in (
+        "inputs/rgb.png",
+        "inputs/depth.png",
+        "inputs/camera.json",
+        "inputs/T_world_ee.json",
+    ):
+        if not (job_dir / relative).is_file():
+            missing.append(relative)
+    for object_name in ("wide_mouth_bottle", "beaker", "dropper"):
+        relative = f"output/00_segmentation/{object_name}/mask.png"
+        path = job_dir / relative
+        if not path.is_file():
+            missing.append(relative)
+            continue
+        try:
+            if PILImage.open(path).convert("L").getbbox() is None:
+                missing.append(f"{relative} (empty)")
+        except OSError:
+            missing.append(f"{relative} (unreadable)")
+    validation = job_dir / "output/00_segmentation/instance_validation.json"
+    if validation.is_file():
+        try:
+            if json.loads(validation.read_text(encoding="utf-8")).get("valid") is not True:
+                missing.append("distinct object instances (manual affordance points cannot repair duplicate instances)")
+        except (OSError, ValueError):
+            missing.append("readable object instance validation")
+    return missing
+
+
+def _manual_affordance_ui_html(job_id: str) -> str:
+    template = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Manual Affordance Points</title>
+  <style>
+    body { font-family: sans-serif; margin: 20px; background: #17191d; color: #eee; }
+    main { max-width: 980px; margin: auto; }
+    canvas { max-width: 100%; height: auto; border: 1px solid #555; cursor: crosshair; }
+    button, select { margin: 5px 4px 5px 0; padding: 8px 12px; }
+    #steps li.active { color: #ffe066; font-weight: bold; }
+    #steps li.done { color: #8ce99a; }
+    #status { white-space: pre-wrap; padding: 10px; background: #24272d; }
+  </style>
+</head>
+<body><main>
+  <h2>人工指定四个 Affordance 点</h2>
+  <p>依次点击：广口瓶塞、广口瓶身抓取点、烧杯口、滴管胶头。坐标使用原始图像像素。</p>
+  <label>底图：</label>
+  <select id="view">
+    <option value="rgb">原始 RGB</option>
+    <option value="wide_mouth_bottle">广口瓶分割</option>
+    <option value="beaker">烧杯分割</option>
+    <option value="dropper">滴管分割</option>
+  </select>
+  <button id="undo">撤销</button><button id="reset">重置</button>
+  <ol id="steps"></ol>
+  <canvas id="canvas"></canvas><br>
+  <button id="submit" disabled>提交并继续三维计算</button>
+  <div id="status">正在载入…</div>
+<script>
+const jobId = "__JOB_ID__";
+const base = `/v1/complex-demo/jobs/${jobId}/manual-affordances`;
+const specs = [
+  ["wide_mouth_bottle", "stopper", "广口瓶塞", "#ff6b6b"],
+  ["wide_mouth_bottle", "body_grasp", "广口瓶身抓取点", "#ffa94d"],
+  ["beaker", "mouth", "烧杯口", "#74c0fc"],
+  ["dropper", "bulb", "滴管胶头", "#da77f2"]
+];
+const fragment = new URLSearchParams(location.hash.slice(1));
+let token = fragment.get("token") || prompt("请输入 LAG_API_TOKEN");
+let points = [];
+let background = new Image();
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const statusBox = document.getElementById("status");
+const headers = () => ({Authorization: `Bearer ${token}`});
+
+function renderSteps() {
+  const list = document.getElementById("steps");
+  list.innerHTML = "";
+  specs.forEach((spec, index) => {
+    const li = document.createElement("li");
+    li.textContent = points[index] ? `${spec[2]}: (${points[index][0].toFixed(1)}, ${points[index][1].toFixed(1)})` : spec[2];
+    li.className = points[index] ? "done" : (index === points.length ? "active" : "");
+    list.appendChild(li);
+  });
+  document.getElementById("submit").disabled = points.length !== specs.length;
+}
+
+function draw() {
+  if (!background.naturalWidth) return;
+  ctx.drawImage(background, 0, 0, canvas.width, canvas.height);
+  points.forEach((point, index) => {
+    ctx.beginPath(); ctx.arc(point[0], point[1], 8, 0, Math.PI * 2);
+    ctx.fillStyle = specs[index][3]; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = "white"; ctx.stroke();
+    ctx.font = "16px sans-serif"; ctx.fillStyle = "white";
+    ctx.fillText(`${index + 1}. ${specs[index][2]}`, point[0] + 10, Math.max(18, point[1] - 10));
+  });
+}
+
+async function loadView() {
+  const kind = document.getElementById("view").value;
+  const response = await fetch(`${base}/image/${kind}`, {headers: headers()});
+  if (!response.ok) throw new Error(await response.text());
+  const blob = await response.blob();
+  background = new Image();
+  background.onload = () => { canvas.width = background.naturalWidth; canvas.height = background.naturalHeight; draw(); };
+  background.src = URL.createObjectURL(blob);
+}
+
+canvas.addEventListener("click", event => {
+  if (points.length >= specs.length) return;
+  const rect = canvas.getBoundingClientRect();
+  points.push([(event.clientX - rect.left) * canvas.width / rect.width, (event.clientY - rect.top) * canvas.height / rect.height]);
+  renderSteps(); draw();
+});
+document.getElementById("view").addEventListener("change", () => loadView().catch(error => statusBox.textContent = error));
+document.getElementById("undo").onclick = () => { points.pop(); renderSteps(); draw(); };
+document.getElementById("reset").onclick = () => { points = []; renderSteps(); draw(); };
+document.getElementById("submit").onclick = async () => {
+  const payload = {};
+  specs.forEach((spec, index) => { payload[spec[0]] ||= {}; payload[spec[0]][spec[1]] = points[index]; });
+  statusBox.textContent = "正在提交…";
+  const response = await fetch(base, {method: "POST", headers: {...headers(), "Content-Type": "application/json"}, body: JSON.stringify(payload)});
+  const body = await response.json();
+  if (!response.ok) { statusBox.textContent = JSON.stringify(body, null, 2); return; }
+  statusBox.textContent = `已重新入队：${body.job_id}\n状态：${body.state}`;
+  document.getElementById("submit").disabled = true;
+};
+
+(async () => {
+  try {
+    const response = await fetch(base, {headers: headers()});
+    const info = await response.json();
+    if (!response.ok) throw new Error(JSON.stringify(info));
+    statusBox.textContent = `任务状态：${info.state}\n图像尺寸：${info.image.width}x${info.image.height}`;
+    renderSteps(); await loadView();
+  } catch (error) { statusBox.textContent = String(error); }
+})();
+</script></main></body></html>"""
+    return template.replace("__JOB_ID__", job_id)
+
+
 def _validate_stirring_form(
     capture_id: str,
     rod_radius_m: float,
@@ -946,6 +1181,113 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             return jobs.get("complex_demo", job_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Job not found") from exc
+
+    @app.get("/v1/complex-demo/jobs/{job_id}/manual-affordances/ui", response_class=HTMLResponse)
+    async def manual_affordance_ui(
+        job_id: str, jobs: UnifiedJobManager = Depends(manager)
+    ) -> HTMLResponse:
+        try:
+            normalized_job_id = str(uuid.UUID(job_id))
+            jobs.get("complex_demo", normalized_job_id)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="Job not found") from exc
+        return HTMLResponse(_manual_affordance_ui_html(normalized_job_id))
+
+    @app.get("/v1/complex-demo/jobs/{job_id}/manual-affordances")
+    async def get_manual_affordance_context(
+        job_id: str, _: None = Depends(authorize), jobs: UnifiedJobManager = Depends(manager)
+    ) -> dict[str, Any]:
+        try:
+            job = jobs.get("complex_demo", job_id)
+            job_dir = jobs.job_dir("complex_demo", job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Job not found") from exc
+        rgb_path = job_dir / "inputs" / "rgb.png"
+        if not rgb_path.is_file():
+            raise HTTPException(status_code=409, detail="Job is missing inputs/rgb.png")
+        with PILImage.open(rgb_path) as image:
+            width, height = image.size
+        missing = _manual_resume_prerequisites(job_dir)
+        return {
+            "job_id": job_id,
+            "state": job.get("state"),
+            "can_resume": job.get("state") in {"failed", "interrupted"} and not missing,
+            "blocking_prerequisites": missing,
+            "image": {"width": width, "height": height},
+            "required_points": [
+                {"object": object_name, "region": region_name}
+                for object_name, region_name in MANUAL_AFFORDANCE_POINT_PATHS
+            ],
+            "current_points": job.get("metadata", {}).get("manual_affordance_points"),
+            "images": {
+                kind: f"/v1/complex-demo/jobs/{job_id}/manual-affordances/image/{kind}"
+                for kind in ("rgb", "wide_mouth_bottle", "beaker", "dropper")
+            },
+            "ui": f"/v1/complex-demo/jobs/{job_id}/manual-affordances/ui",
+        }
+
+    @app.get("/v1/complex-demo/jobs/{job_id}/manual-affordances/image/{kind}")
+    async def get_manual_affordance_image(
+        job_id: str,
+        kind: str,
+        _: None = Depends(authorize),
+        jobs: UnifiedJobManager = Depends(manager),
+    ) -> FileResponse:
+        try:
+            jobs.get("complex_demo", job_id)
+            job_dir = jobs.job_dir("complex_demo", job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Job not found") from exc
+        paths = {
+            "rgb": job_dir / "inputs" / "rgb.png",
+            "wide_mouth_bottle": job_dir / "output" / "00_segmentation" / "wide_mouth_bottle" / "overlay.png",
+            "beaker": job_dir / "output" / "00_segmentation" / "beaker" / "overlay.png",
+            "dropper": job_dir / "output" / "00_segmentation" / "dropper" / "overlay.png",
+        }
+        path = paths.get(kind)
+        if path is None:
+            raise HTTPException(status_code=400, detail="kind must be rgb, wide_mouth_bottle, beaker, or dropper")
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail=f"Image is not available: {kind}")
+        return FileResponse(path, media_type="image/png", filename=f"{job_id}_{kind}.png")
+
+    @app.post("/v1/complex-demo/jobs/{job_id}/manual-affordances", status_code=202)
+    async def submit_manual_affordances(
+        job_id: str,
+        payload: dict[str, Any],
+        _: None = Depends(authorize),
+        jobs: UnifiedJobManager = Depends(manager),
+    ) -> dict[str, Any]:
+        try:
+            job = jobs.get("complex_demo", job_id)
+            job_dir = jobs.job_dir("complex_demo", job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Job not found") from exc
+        if job.get("state") not in {"failed", "interrupted"}:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Job state is {job.get('state')}; only failed/interrupted jobs can resume",
+            )
+        missing = _manual_resume_prerequisites(job_dir)
+        if missing:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": "Job cannot resume after affordance override", "missing": missing},
+            )
+        with PILImage.open(job_dir / "inputs" / "rgb.png") as image:
+            width, height = image.size
+        points = _normalize_manual_affordance_points(payload, width, height)
+        write_json(job_dir / "inputs" / "manual_affordance_points.json", points)
+        try:
+            queued = jobs.resume_complex_with_manual_affordances(job_id, points)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "job_id": queued["job_id"],
+            "state": queued["state"],
+            "affordance_source": "manual",
+            "manual_affordance_points": points,
+        }
 
     @app.get("/v1/complex-demo/jobs/{job_id}/result")
     async def get_complex_result(

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-det", type=int, default=1000)
     parser.add_argument("--device", default="")
     parser.add_argument("--mask-thresh", type=float, default=0.5)
+    parser.add_argument("--targets-json", help='Export several classes from one forward: {"beaker":6,...}')
+    parser.add_argument("--debug-feature-maps", action="store_true", help="Enable the YOLO repository's intermediate JPEG dumps.")
+    parser.add_argument("--timings-json", help="Write model loading, forward and export wall times.")
     return parser.parse_args()
 
 
@@ -64,11 +69,18 @@ def resolve_class_id(class_name: str | None, class_id: int | None, names: dict[i
     raise ValueError(f"Class name not found: {class_name}. Available classes: {available}")
 
 
-def import_yolo(repo: str | Path) -> dict[str, Any]:
+def import_yolo(repo: str | Path, debug_feature_maps: bool = False) -> dict[str, Any]:
     repo_path = Path(repo).expanduser().resolve()
     if str(repo_path) not in sys.path:
         sys.path.insert(0, str(repo_path))
     from models.common import DetectMultiBackend
+    import models.common as common
+    if hasattr(common, "visualize_feature_map"):
+        # This custom YOLO's C3 calls the debug writer unconditionally. Disable
+        # only that writer in this exporter process, leaving attention/math intact.
+        writer = getattr(common, "_lag_original_feature_map_writer", common.visualize_feature_map)
+        common._lag_original_feature_map_writer = writer
+        common.visualize_feature_map = writer if debug_feature_maps else lambda *args, **kwargs: None
     from utils.augmentations import letterbox
     from utils.general import check_img_size, non_max_suppression, scale_boxes
     from utils.segment.general import process_mask, scale_image
@@ -135,21 +147,36 @@ def write_empty_outputs(output_dir: Path, image_bgr: np.ndarray, metadata: dict[
         json.dump(metadata, file_handle, ensure_ascii=False, indent=2)
 
 
-def export_mask(args: argparse.Namespace) -> Path:
-    yolo = import_yolo(args.repo)
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
+def export_masks(args: argparse.Namespace) -> list[Path]:
+    started = time.perf_counter()
+    yolo = import_yolo(args.repo, getattr(args, "debug_feature_maps", False))
     data_names = normalize_names(load_yaml(args.data).get("names", {})) if args.data else {}
     image_bgr = cv2.imread(str(args.rgb), cv2.IMREAD_COLOR)
     if image_bgr is None:
         raise FileNotFoundError(f"Unable to read RGB image: {args.rgb}")
 
-    device = yolo["select_device"](args.device)
+    device_arg = "" if os.environ.get("CUDA_VISIBLE_DEVICES") and args.device in {"0", "cuda:0"} else args.device
+    device = yolo["select_device"](device_arg)
     model = yolo["DetectMultiBackend"](args.weights, device=device, data=args.data or None)
     stride, model_names, pt = model.stride, normalize_names(model.names), model.pt
     names = data_names or model_names
     target_class_id = resolve_class_id(args.class_name, args.class_id, names)
+    targets_json = getattr(args, "targets_json", None)
+    if targets_json:
+        targets = json.loads(targets_json)
+        if not isinstance(targets, dict) or not targets:
+            raise ValueError("targets-json must be a non-empty object mapping names to class IDs")
+        for name, class_id in targets.items():
+            if not isinstance(name, str) or name in {"", ".", ".."} or Path(name).name != name:
+                raise ValueError(f"Invalid target name: {name!r}")
+            if type(class_id) is not int or class_id not in names:
+                raise ValueError(f"Invalid target class ID: {class_id!r}")
+        destinations = [(class_id, Path(args.output_dir) / name) for name, class_id in targets.items()]
+    else:
+        destinations = [(target_class_id, Path(args.output_dir))]
+    if model.device.type == "cuda":
+        torch.cuda.synchronize(model.device)
+    loaded = time.perf_counter()
     imgsz = yolo["check_img_size"](args.imgsz, s=stride)
 
     image = yolo["letterbox"](image_bgr, imgsz, stride=stride, auto=pt)[0]
@@ -158,8 +185,39 @@ def export_mask(args: argparse.Namespace) -> Path:
     image_tensor = torch.from_numpy(image).to(model.device).float() / 255.0
     image_tensor = image_tensor.unsqueeze(0)
 
-    output = model(image_tensor)
+    if model.device.type == "cuda":
+        torch.cuda.synchronize(model.device)
+    prepared = time.perf_counter()
+    with torch.inference_mode():
+        output = model(image_tensor)
     predictions, protos = unpack_segmentation_output(output)
+    if model.device.type == "cuda":
+        torch.cuda.synchronize(model.device)
+    inferred = time.perf_counter()
+    with torch.inference_mode():
+        paths = [export_instance(args, yolo, predictions.clone(), protos, image_tensor,
+                                 image_bgr, names, class_id, output_dir)
+                 for class_id, output_dir in destinations]
+    if getattr(args, "timings_json", None):
+        timing_path = Path(args.timings_json)
+        timing_path.parent.mkdir(parents=True, exist_ok=True)
+        timing_path.write_text(json.dumps({
+            "model_load_seconds": loaded - started, "prepare_seconds": prepared - loaded,
+            "forward_seconds": inferred - prepared, "export_seconds": time.perf_counter() - inferred,
+            "model_load_count": 1, "forward_count": 1, "objects": len(paths),
+            "debug_feature_maps": getattr(args, "debug_feature_maps", False),
+        }, indent=2))
+    return paths
+
+
+def export_mask(args: argparse.Namespace) -> Path:
+    """Keep the existing single-object Python entry point compatible."""
+    return export_masks(args)[0]
+
+
+def export_instance(args, yolo, predictions, protos, image_tensor, image_bgr, names,
+                    target_class_id, output_dir: Path) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
     classes = [target_class_id] if target_class_id is not None else None
     predictions = yolo["non_max_suppression"](
         predictions,
@@ -246,8 +304,8 @@ def export_mask(args: argparse.Namespace) -> Path:
 
 def main() -> None:
     args = parse_args()
-    mask_path = export_mask(args)
-    print(mask_path)
+    for mask_path in export_masks(args):
+        print(mask_path)
 
 
 if __name__ == "__main__":

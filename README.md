@@ -1,5 +1,11 @@
 # Language Affordance Grasp
 
+复杂实验服务现默认使用 **Qwen3-VL-8B-Instruct + SAM2** 替换 YOLO / chem_hova 前端；配置、旧流程回退和人工恢复说明见 [`README_QWEN_SAM.md`](README_QWEN_SAM.md)。下面的通用 CLI 与旧实验说明仍对应各自原有路线。
+
+尺度位姿迭代阶段的参数统计、选定配置及“已有模型＋新 mask”复用方式见 [`README_POSE_REFINEMENT.md`](README_POSE_REFINEMENT.md)。
+
+统一主轴算法及 mesh／点云轴输出见 [`README_UNIVERSAL_AXIS.md`](README_UNIVERSAL_AXIS.md)。早期对照发现上下倒置，现已增加正反方向独立完整优化及优化后选向，CPU 验证通过；修复状态和数据见 [`README_AXIS_DIRECTION.md`](README_AXIS_DIRECTION.md)。
+
 玻璃棒最终搅拌阶段使用独立的 CPU 几何定位接口（不运行 SAM3D）。服务器/本地输入输出契约和本地机械臂配合要求见
 [`STIRRING_LOCAL_INTEGRATION_PROMPT.md`](STIRRING_LOCAL_INTEGRATION_PROMPT.md)。
 

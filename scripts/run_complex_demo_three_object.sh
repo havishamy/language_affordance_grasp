@@ -11,7 +11,14 @@ LAG_YOLO_DATA="${LAG_YOLO_DATA:-/home/dsj/dataset/mydata/server/mydata.yaml}"
 LAG_FASTSAM_CHECKPOINT="${LAG_FASTSAM_CHECKPOINT:-$LAG_FASTSAM_REPO/affordance_runs/chem_hova_fullimg_e5/best.pt}"
 LAG_PIPELINE_PYTHON="${LAG_PIPELINE_PYTHON:-/home/dsj/miniconda3/envs/sam3d-objects/bin/python}"
 LAG_CONDA="${LAG_CONDA:-/home/dsj/miniconda3/bin/conda}"
-LAG_MIN_FREE_MB="${LAG_MIN_FREE_MB:-22000}"
+LAG_MIN_FREE_MB="${LAG_MIN_FREE_MB:-15000}"
+LAG_OPTIMIZED_INFERENCE="${LAG_OPTIMIZED_INFERENCE:-1}"
+LAG_PERCEPTION_BACKEND="${LAG_PERCEPTION_BACKEND:-qwen_sam}"
+LAG_QWEN_PYTHON="${LAG_QWEN_PYTHON:-$LAG_REPO/.venvs/qwen-sam/bin/python}"
+LAG_QWEN_MODEL="${LAG_QWEN_MODEL:-/home/dsj/code/model_cache/Qwen3-VL-8B-Instruct}"
+LAG_QWEN_QUANTIZATION="${LAG_QWEN_QUANTIZATION:-nf4}"
+LAG_SAM_REPO="${LAG_SAM_REPO:-/home/dsj/code/ultralytics}"
+LAG_SAM_CHECKPOINT="${LAG_SAM_CHECKPOINT:-$LAG_SAM_REPO/apply/sam2_t.pt}"
 
 # Dataset class IDs from /home/dsj/dataset/mydata/server/mydata.yaml.
 LAG_DROPPER_CLASS_ID="${LAG_DROPPER_CLASS_ID:-2}"
@@ -38,6 +45,7 @@ LAG_CAPTURE_ID=
 LAG_JOB_ID=
 LAG_REQUESTED_OBJECTS_JSON='["wide_mouth_bottle","beaker","dropper"]'
 LAG_REQUESTED_AFFORDANCE_REGIONS_JSON='{"wide_mouth_bottle":["stopper","body_grasp"],"beaker":["mouth"],"dropper":["bulb"]}'
+LAG_MANUAL_AFFORDANCE_POINTS_JSON=
 LAG_DRY_RUN=0
 
 usage() {
@@ -53,6 +61,7 @@ Usage:
     [--job-id JOB_ID] \
     [--requested-objects-json JSON] \
     [--requested-affordance-regions-json JSON] \
+    [--manual-affordance-points-json JSON] \
     [--table-mask TABLE_MASK.png] \
     [--depth-scale 0.001] \
     [--gpu PHYSICAL_GPU_INDEX] \
@@ -64,6 +73,11 @@ The supported request is intentionally strict:
   regions: {"wide_mouth_bottle":["stopper","body_grasp"],"beaker":["mouth"],"dropper":["bulb"]}
 
 Environment overrides:
+  LAG_PERCEPTION_BACKEND=qwen_sam  # legacy uses YOLO + chem_hova
+  LAG_QWEN_QUANTIZATION=nf4        # bf16 is also supported
+  LAG_QWEN_PYTHON=/path/to/qwen-sam/bin/python
+  LAG_QWEN_MODEL=/path/to/Qwen3-VL-8B-Instruct
+  LAG_SAM_CHECKPOINT=/path/to/sam2_t.pt
   LAG_WIDE_MOUTH_BOTTLE_CLASS_ID=14
   LAG_BEAKER_CLASS_ID=6
   LAG_DROPPER_CLASS_ID=2
@@ -72,6 +86,7 @@ Environment overrides:
   LAG_BEAKER_MOUTH_INSTRUCTION="..."
   LAG_BULB_INSTRUCTION="..."
   LAG_MIN_FREE_MB=22000
+  LAG_OPTIMIZED_INFERENCE=1  # 0 keeps the per-object legacy execution path
 EOF
 }
 
@@ -86,6 +101,7 @@ while [[ $# -gt 0 ]]; do
     --job-id) LAG_JOB_ID="$2"; shift 2 ;;
     --requested-objects-json) LAG_REQUESTED_OBJECTS_JSON="$2"; shift 2 ;;
     --requested-affordance-regions-json) LAG_REQUESTED_AFFORDANCE_REGIONS_JSON="$2"; shift 2 ;;
+    --manual-affordance-points-json) LAG_MANUAL_AFFORDANCE_POINTS_JSON="$2"; shift 2 ;;
     --table-mask) LAG_TABLE_MASK="$2"; shift 2 ;;
     --depth-scale) LAG_DEPTH_SCALE="$2"; shift 2 ;;
     --gpu) LAG_GPU_INDEX="$2"; shift 2 ;;
@@ -95,6 +111,11 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+case "$LAG_PERCEPTION_BACKEND" in
+  qwen_sam|legacy) ;;
+  *) echo "Unknown LAG_PERCEPTION_BACKEND: $LAG_PERCEPTION_BACKEND" >&2; exit 2 ;;
+esac
 
 for LAG_REQUIRED_VALUE in "$LAG_RGB" "$LAG_DEPTH" "$LAG_INTRINSICS" "$LAG_CALIBRATION" "$LAG_WORLD_EE"; do
   if [[ -z "$LAG_REQUIRED_VALUE" ]]; then
@@ -176,6 +197,9 @@ LAG_CURRENT_CODE=PIPELINE_COMMAND_FAILED
 on_error() {
   local exit_code=$?
   set +e
+  if [[ ( "$LAG_CURRENT_STAGE" == affordance_batch || "$LAG_CURRENT_STAGE" == sam3d_batch || "$LAG_CURRENT_STAGE" == qwen_sam_perception ) && -s "$LAG_OUTPUT_DIR/failure.json" ]]; then
+    exit "$exit_code"
+  fi
   "$LAG_PIPELINE_PYTHON" -m language_affordance_grasp.complex_demo_export write-failure \
     --output "$LAG_OUTPUT_DIR/failure.json" \
     --stage "$LAG_CURRENT_STAGE" \
@@ -200,7 +224,9 @@ run_stage() {
     printf ' %q' "$@"
     printf '\n'
   else
+    printf '{"event":"stage_start","stage":"%s","object":"%s","region":"%s","unix_time":%s}\n' "$LAG_CURRENT_STAGE" "$LAG_CURRENT_OBJECT" "$LAG_CURRENT_REGION" "$EPOCHREALTIME" >> "$LAG_OUTPUT_DIR/stage_timings.jsonl"
     "$@"
+    printf '{"event":"stage_end","stage":"%s","object":"%s","region":"%s","unix_time":%s}\n' "$LAG_CURRENT_STAGE" "$LAG_CURRENT_OBJECT" "$LAG_CURRENT_REGION" "$EPOCHREALTIME" >> "$LAG_OUTPUT_DIR/stage_timings.jsonl"
   fi
 }
 
@@ -223,6 +249,7 @@ LAG_CANONICAL_INTRINSICS="$LAG_OUTPUT_DIR/run_inputs/intrinsics_canonical.json"
 echo "Physical GPU: $LAG_GPU_INDEX (${LAG_FREE_MB} MiB free at start)"
 echo "Output directory: $LAG_OUTPUT_DIR"
 echo "Classes: wide-mouth bottle=$LAG_WIDE_MOUTH_BOTTLE_CLASS_ID, beaker=$LAG_BEAKER_CLASS_ID, dropper=$LAG_DROPPER_CLASS_ID"
+echo "Perception backend: $LAG_PERCEPTION_BACKEND"
 
 run_stage "input_validation" "" "" "INVALID_INPUT" \
   "$LAG_PIPELINE_PYTHON" -m language_affordance_grasp.complex_demo_export validate-inputs \
@@ -240,23 +267,54 @@ run_stage "calibration_validation" "" "" "INVALID_CALIBRATION_CHAIN" \
   "$LAG_PIPELINE_PYTHON" -m language_affordance_grasp.titration_targets validate-calibration \
   --calibration "$LAG_CALIBRATION" --world-ee "$LAG_WORLD_EE"
 
-run_stage "object_segmentation" "wide_mouth_bottle" "" "OBJECT_SEGMENTATION_FAILED" \
-  "$LAG_CONDA" run --no-capture-output -n base python "$LAG_YOLO_EXPORTER" \
-  --repo "$LAG_YOLO_REPO" --weights "$LAG_YOLO_WEIGHTS" --data "$LAG_YOLO_DATA" \
-  --rgb "$LAG_RGB" --output-dir "$LAG_WIDE_SEG" --class-id "$LAG_WIDE_MOUTH_BOTTLE_CLASS_ID" \
-  --selection best --imgsz 640 --conf-thres 0.25 --iou-thres 0.45 --max-det 1000 --device 0 --mask-thresh 0.5
+if [[ "$LAG_PERCEPTION_BACKEND" == qwen_sam ]]; then
+  if [[ -n "$LAG_MANUAL_AFFORDANCE_POINTS_JSON" && -s "$LAG_WIDE_SEG/mask.png" && -s "$LAG_BEAKER_SEG/mask.png" && -s "$LAG_DROPPER_SEG/mask.png" ]]; then
+    echo "Manual recovery: reusing existing object masks."
+    run_stage "qwen_sam_perception" "" "" "INVALID_OBJECT_MASK" \
+      env PYTHONUTF8=1 "$LAG_QWEN_PYTHON" -m language_affordance_grasp.qwen_sam \
+      --rgb "$LAG_RGB" --output-dir "$LAG_OUTPUT_DIR" --validate-masks-only
+  else
+    LAG_QWEN_EXTRA_ARGS=()
+    if [[ -n "$LAG_MANUAL_AFFORDANCE_POINTS_JSON" ]]; then
+      LAG_QWEN_EXTRA_ARGS=(--objects-only)
+    fi
+    run_stage "qwen_sam_perception" "" "" "QWEN_SAM_FAILED" \
+      env PYTHONUTF8=1 "$LAG_QWEN_PYTHON" -m language_affordance_grasp.qwen_sam \
+      --rgb "$LAG_RGB" --output-dir "$LAG_OUTPUT_DIR" \
+      --model "$LAG_QWEN_MODEL" --quantization "$LAG_QWEN_QUANTIZATION" \
+      --sam-repo "$LAG_SAM_REPO" --sam-checkpoint "$LAG_SAM_CHECKPOINT" \
+      --stopper-instruction "$LAG_STOPPER_INSTRUCTION" --body-grasp-instruction "$LAG_BODY_GRASP_INSTRUCTION" \
+      --mouth-instruction "$LAG_BEAKER_MOUTH_INSTRUCTION" --bulb-instruction "$LAG_BULB_INSTRUCTION" \
+      "${LAG_QWEN_EXTRA_ARGS[@]}"
+  fi
+elif [[ "$LAG_OPTIMIZED_INFERENCE" == 1 ]]; then
+  run_stage "object_segmentation_batch" "" "" "OBJECT_SEGMENTATION_FAILED" \
+    "$LAG_CONDA" run --no-capture-output -n base python "$LAG_YOLO_EXPORTER" \
+    --repo "$LAG_YOLO_REPO" --weights "$LAG_YOLO_WEIGHTS" --data "$LAG_YOLO_DATA" \
+    --rgb "$LAG_RGB" --output-dir "$LAG_OUTPUT_DIR/00_segmentation" \
+    --targets-json "{\"wide_mouth_bottle\":$LAG_WIDE_MOUTH_BOTTLE_CLASS_ID,\"beaker\":$LAG_BEAKER_CLASS_ID,\"dropper\":$LAG_DROPPER_CLASS_ID}" \
+    --selection best --imgsz 640 --conf-thres 0.25 --iou-thres 0.45 --max-det 1000 --device 0 --mask-thresh 0.5 \
+    --timings-json "$LAG_OUTPUT_DIR/yolo_timings.json"
+else
+  run_stage "object_segmentation" "wide_mouth_bottle" "" "OBJECT_SEGMENTATION_FAILED" \
+    "$LAG_CONDA" run --no-capture-output -n base python "$LAG_YOLO_EXPORTER" \
+    --repo "$LAG_YOLO_REPO" --weights "$LAG_YOLO_WEIGHTS" --data "$LAG_YOLO_DATA" \
+    --rgb "$LAG_RGB" --output-dir "$LAG_WIDE_SEG" --class-id "$LAG_WIDE_MOUTH_BOTTLE_CLASS_ID" \
+    --selection best --imgsz 640 --conf-thres 0.25 --iou-thres 0.45 --max-det 1000 --device 0 --mask-thresh 0.5
 
-run_stage "object_segmentation" "beaker" "" "OBJECT_SEGMENTATION_FAILED" \
-  "$LAG_CONDA" run --no-capture-output -n base python "$LAG_YOLO_EXPORTER" \
-  --repo "$LAG_YOLO_REPO" --weights "$LAG_YOLO_WEIGHTS" --data "$LAG_YOLO_DATA" \
-  --rgb "$LAG_RGB" --output-dir "$LAG_BEAKER_SEG" --class-id "$LAG_BEAKER_CLASS_ID" \
-  --selection best --imgsz 640 --conf-thres 0.25 --iou-thres 0.45 --max-det 1000 --device 0 --mask-thresh 0.5
+  run_stage "object_segmentation" "beaker" "" "OBJECT_SEGMENTATION_FAILED" \
+    "$LAG_CONDA" run --no-capture-output -n base python "$LAG_YOLO_EXPORTER" \
+    --repo "$LAG_YOLO_REPO" --weights "$LAG_YOLO_WEIGHTS" --data "$LAG_YOLO_DATA" \
+    --rgb "$LAG_RGB" --output-dir "$LAG_BEAKER_SEG" --class-id "$LAG_BEAKER_CLASS_ID" \
+    --selection best --imgsz 640 --conf-thres 0.25 --iou-thres 0.45 --max-det 1000 --device 0 --mask-thresh 0.5
 
-run_stage "object_segmentation" "dropper" "" "OBJECT_SEGMENTATION_FAILED" \
-  "$LAG_CONDA" run --no-capture-output -n base python "$LAG_YOLO_EXPORTER" \
-  --repo "$LAG_YOLO_REPO" --weights "$LAG_YOLO_WEIGHTS" --data "$LAG_YOLO_DATA" \
-  --rgb "$LAG_RGB" --output-dir "$LAG_DROPPER_SEG" --class-id "$LAG_DROPPER_CLASS_ID" \
-  --selection best --imgsz 640 --conf-thres 0.25 --iou-thres 0.45 --max-det 1000 --device 0 --mask-thresh 0.5
+  run_stage "object_segmentation" "dropper" "" "OBJECT_SEGMENTATION_FAILED" \
+    "$LAG_CONDA" run --no-capture-output -n base python "$LAG_YOLO_EXPORTER" \
+    --repo "$LAG_YOLO_REPO" --weights "$LAG_YOLO_WEIGHTS" --data "$LAG_YOLO_DATA" \
+    --rgb "$LAG_RGB" --output-dir "$LAG_DROPPER_SEG" --class-id "$LAG_DROPPER_CLASS_ID" \
+    --selection best --imgsz 640 --conf-thres 0.25 --iou-thres 0.45 --max-det 1000 --device 0 --mask-thresh 0.5
+
+fi
 
 if [[ "$LAG_DRY_RUN" == 0 ]]; then
   run_stage "mask_validation" "wide_mouth_bottle" "" "INVALID_OBJECT_MASK" \
@@ -306,20 +364,52 @@ run_affordance() {
   fi
 }
 
-run_affordance wide_mouth_bottle stopper "$LAG_WIDE_SEG/mask.png" "$LAG_BEAKER_SEG/mask.png" "$LAG_DROPPER_SEG/mask.png" "$LAG_STOPPER_INSTRUCTION" "$LAG_STOPPER_AFF"
-run_affordance wide_mouth_bottle body_grasp "$LAG_WIDE_SEG/mask.png" "$LAG_BEAKER_SEG/mask.png" "$LAG_DROPPER_SEG/mask.png" "$LAG_BODY_GRASP_INSTRUCTION" "$LAG_BODY_AFF"
-run_affordance beaker mouth "$LAG_BEAKER_SEG/mask.png" "$LAG_WIDE_SEG/mask.png" "$LAG_DROPPER_SEG/mask.png" "$LAG_BEAKER_MOUTH_INSTRUCTION" "$LAG_BEAKER_MOUTH_AFF"
-run_affordance dropper bulb "$LAG_DROPPER_SEG/mask.png" "$LAG_WIDE_SEG/mask.png" "$LAG_BEAKER_SEG/mask.png" "$LAG_BULB_INSTRUCTION" "$LAG_BULB_AFF"
+run_manual_affordance() {
+  local object_name="$1"
+  local region_name="$2"
+  local target_mask="$3"
+  local affordance_dir="$4"
+  run_stage "manual_affordance" "$object_name" "$region_name" "INVALID_MANUAL_AFFORDANCE" \
+    "$LAG_PIPELINE_PYTHON" -m language_affordance_grasp.affordance_roi manual \
+    --points-json "$LAG_MANUAL_AFFORDANCE_POINTS_JSON" --object "$object_name" --region "$region_name" \
+    --rgb "$LAG_RGB" --target-mask "$target_mask" --output-dir "$affordance_dir" --sigma 18
+}
 
-if [[ "$LAG_DRY_RUN" == 0 ]]; then
-  run_stage "affordance_separation_validation" "wide_mouth_bottle" "stopper_vs_body_grasp" "AFFORDANCE_REGIONS_NOT_SEPARATED" \
-    "$LAG_PIPELINE_PYTHON" -m language_affordance_grasp.complex_demo_export validate-separation \
-    --first-heatmap "$LAG_STOPPER_AFF/affordance_heatmap.npy" \
-    --second-heatmap "$LAG_BODY_AFF/affordance_heatmap.npy" \
-    --target-mask "$LAG_WIDE_SEG/mask.png" --object wide_mouth_bottle \
-    --first-region stopper --second-region body_grasp --top-fraction 0.15 \
-    --max-iou 0.45 --min-vertical-gap 0.12 \
-    --output "$LAG_OUTPUT_DIR/01_affordance/wide_mouth_bottle/separation_metrics.json"
+if [[ -n "$LAG_MANUAL_AFFORDANCE_POINTS_JSON" ]]; then
+  echo "Affordance source: manual pixel points"
+  run_manual_affordance wide_mouth_bottle stopper "$LAG_WIDE_SEG/mask.png" "$LAG_STOPPER_AFF"
+  run_manual_affordance wide_mouth_bottle body_grasp "$LAG_WIDE_SEG/mask.png" "$LAG_BODY_AFF"
+  run_manual_affordance beaker mouth "$LAG_BEAKER_SEG/mask.png" "$LAG_BEAKER_MOUTH_AFF"
+  run_manual_affordance dropper bulb "$LAG_DROPPER_SEG/mask.png" "$LAG_BULB_AFF"
+elif [[ "$LAG_PERCEPTION_BACKEND" == qwen_sam ]]; then
+  echo "Affordance source: Qwen3-VL + SAM2 masks (already generated)."
+else
+  echo "Affordance source: legacy chem_hova model inference"
+  if [[ "$LAG_OPTIMIZED_INFERENCE" == 1 ]]; then
+    run_stage "affordance_batch" "" "" "AFFORDANCE_INFERENCE_FAILED" \
+      "$LAG_PIPELINE_PYTHON" -m language_affordance_grasp.complex_demo_batch affordance \
+      --repo "$LAG_FASTSAM_REPO" --checkpoint "$LAG_FASTSAM_CHECKPOINT" \
+      --rgb "$LAG_RGB" --output-dir "$LAG_OUTPUT_DIR" --device cuda \
+      --method "$LAG_AFFORDANCE_METHOD" --other-dilation "$LAG_AFFORDANCE_OTHER_DILATION" \
+      --stopper-instruction "$LAG_STOPPER_INSTRUCTION" --body-instruction "$LAG_BODY_GRASP_INSTRUCTION" \
+      --mouth-instruction "$LAG_BEAKER_MOUTH_INSTRUCTION" --bulb-instruction "$LAG_BULB_INSTRUCTION"
+  else
+    run_affordance wide_mouth_bottle stopper "$LAG_WIDE_SEG/mask.png" "$LAG_BEAKER_SEG/mask.png" "$LAG_DROPPER_SEG/mask.png" "$LAG_STOPPER_INSTRUCTION" "$LAG_STOPPER_AFF"
+    run_affordance wide_mouth_bottle body_grasp "$LAG_WIDE_SEG/mask.png" "$LAG_BEAKER_SEG/mask.png" "$LAG_DROPPER_SEG/mask.png" "$LAG_BODY_GRASP_INSTRUCTION" "$LAG_BODY_AFF"
+    run_affordance beaker mouth "$LAG_BEAKER_SEG/mask.png" "$LAG_WIDE_SEG/mask.png" "$LAG_DROPPER_SEG/mask.png" "$LAG_BEAKER_MOUTH_INSTRUCTION" "$LAG_BEAKER_MOUTH_AFF"
+    run_affordance dropper bulb "$LAG_DROPPER_SEG/mask.png" "$LAG_WIDE_SEG/mask.png" "$LAG_BEAKER_SEG/mask.png" "$LAG_BULB_INSTRUCTION" "$LAG_BULB_AFF"
+
+    if [[ "$LAG_DRY_RUN" == 0 ]]; then
+      run_stage "affordance_separation_validation" "wide_mouth_bottle" "stopper_vs_body_grasp" "AFFORDANCE_REGIONS_NOT_SEPARATED" \
+        "$LAG_PIPELINE_PYTHON" -m language_affordance_grasp.complex_demo_export validate-separation \
+        --first-heatmap "$LAG_STOPPER_AFF/affordance_heatmap.npy" \
+        --second-heatmap "$LAG_BODY_AFF/affordance_heatmap.npy" \
+        --target-mask "$LAG_WIDE_SEG/mask.png" --object wide_mouth_bottle \
+        --first-region stopper --second-region body_grasp --top-fraction 0.15 \
+        --max-iou 0.45 --min-vertical-gap 0.12 \
+        --output "$LAG_OUTPUT_DIR/01_affordance/wide_mouth_bottle/separation_metrics.json"
+    fi
+  fi
 fi
 
 LAG_TABLE_ARGS=(--table-mask "")
@@ -345,9 +435,18 @@ run_reconstruction() {
     "${LAG_TABLE_ARGS[@]}"
 }
 
-run_reconstruction wide_mouth_bottle "$LAG_WIDE_SEG/mask.png" "$LAG_WIDE_3D" 44
-run_reconstruction beaker "$LAG_BEAKER_SEG/mask.png" "$LAG_BEAKER_3D" 43
-run_reconstruction dropper "$LAG_DROPPER_SEG/mask.png" "$LAG_DROPPER_3D" 42
+if [[ "$LAG_OPTIMIZED_INFERENCE" == 1 ]]; then
+  run_stage "sam3d_batch" "" "" "OBJECT_RECONSTRUCTION_FAILED" \
+    "$LAG_PIPELINE_PYTHON" -m language_affordance_grasp.complex_demo_batch sam3d \
+    --repo "$LAG_SAM3D_REPO" --rgb "$LAG_RGB" --depth "$LAG_DEPTH" \
+    --intrinsics "$LAG_CANONICAL_INTRINSICS" --depth-scale "$LAG_DEPTH_SCALE" \
+    --output-dir "$LAG_OUTPUT_DIR" --device cuda \
+    --config "$LAG_SAM3D_REPO/checkpoints/hf/pipeline.yaml" "${LAG_TABLE_ARGS[@]}"
+else
+  run_reconstruction wide_mouth_bottle "$LAG_WIDE_SEG/mask.png" "$LAG_WIDE_3D" 44
+  run_reconstruction beaker "$LAG_BEAKER_SEG/mask.png" "$LAG_BEAKER_3D" 43
+  run_reconstruction dropper "$LAG_DROPPER_SEG/mask.png" "$LAG_DROPPER_3D" 42
+fi
 
 run_projection() {
   local object_name="$1"
