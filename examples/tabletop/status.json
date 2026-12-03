@@ -1,0 +1,28 @@
+{
+  "metadata": {
+    "depth_scale": 0.0010000000474974513,
+    "requested_objects": [
+      "wide_mouth_bottle",
+      "beaker",
+      "dropper_a",
+      "dropper_b"
+    ],
+    "requested_affordance_regions": {
+      "wide_mouth_bottle": [
+        "stopper",
+        "body_grasp"
+      ],
+      "beaker": [
+        "mouth"
+      ],
+      "dropper_a": [
+        "bulb"
+      ],
+      "dropper_b": [
+        "bulb"
+      ]
+    },
+    "minimum_dropper_size_ratio": 1.1,
+    "capture_id": "tabletop_four_objects"
+  }
+}

@@ -1,0 +1,17 @@
+# Base API and export versions used for reproduction on Python 3.11.
+numpy==1.26.4
+scipy==1.16.3
+Pillow==11.3.0
+PyYAML==6.0.3
+trimesh==4.10.0
+fastapi==0.122.0
+starlette==0.50.0
+pydantic==2.11.10
+python-multipart==0.0.20
+uvicorn==0.38.0
+httpx==0.28.1
+pytest==8.1.1
+# Lightning 2.3.3 imports pkg_resources at runtime.
+setuptools==75.8.2
+wheel==0.45.1
+packaging==24.2

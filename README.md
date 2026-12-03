@@ -18,18 +18,71 @@
 | `scripts/` | 启动、检查和完整实验复现工具 |
 | `weights/`、`runs/` | 本地权重和实验产物，不纳入 Git |
 
-## 环境与权重
+## 安装与复现
 
-使用两个环境：SAM3D Python 3.11 / PyTorch 2.5.1 CUDA 12.1 环境，以及在其基础上增加 Qwen 依赖的环境。安装方法、权重目录和 CUDA 扩展见 [部署说明](docs/deployment.md)。
+### 1. 克隆并安装
 
-在当前服务器上，`.venvs/` 和 `weights/` 使用本地链接复用原有环境和权重。链接不会提交到 Git；在另一台机器上需重新准备这些目录或配置对应路径。
-
-检查环境和运行文件，不加载 GPU 模型：
+本分支以原实验提交 `ddac17d` 为基准。完整解算使用 Linux x86-64、支持 CUDA 12.1 的 NVIDIA 驱动和 Conda。真实示例验证需要至少 22,000 MiB 空闲显存。安装脚本会在克隆目录的 `.venvs/` 创建环境。
 
 ```bash
-./scripts/setup.sh
-./scripts/check.sh
+git clone -b release/reproducible-server-20261202 https://github.com/havishamy/language_affordance_grasp.git lag-repro
+cd lag-repro
+./scripts/install.sh
 ```
+
+### 2. 下载并检查模型
+
+先用自己的 Hugging Face 账号申请 SAM 3D Objects 权重的访问权限，再登录下载。Qwen、SAM2、MoGe 和 SAM3D 权重约占 30 GB。[Meta 模型页](https://huggingface.co/facebook/sam-3d-objects)
+
+```bash
+.venvs/sam3d/bin/hf auth login
+.venvs/sam3d/bin/python scripts/download_weights.py
+./scripts/setup.sh
+```
+
+权重下载到 `weights/`，脚本会校验文件哈希。离线机器可将准备好的 `weights/` 复制过去并运行 `.venvs/sam3d/bin/python scripts/download_weights.py --verify-only`。CUDA 扩展、权重来源和路径见 [部署说明](docs/deployment.md)。
+
+### 3. 复现四物体解算
+
+仓库内的 `examples/tabletop/` 提供一组真实 RGB-D 和示例坐标系。以下命令会在测试进程中启动 API，实际运行 Qwen、SAM2、SAM3D、位姿恢复和 ZIP 导出。将 `--gpu 0` 换成空闲 GPU 的编号。每次验证使用一个新的输出目录。
+
+```bash
+./scripts/verify_experiment.sh \
+  --source examples/tabletop \
+  --calibration examples/tabletop/calibration.json \
+  --destination runs/verification/tabletop \
+  --gpu 0 --download-all
+```
+
+完成后查看 `runs/verification/tabletop/verification.json` 的 `passed`、四个物体和各部位的投影点统计。`result.json` 包含结果，`all_bundle.zip` 包含完整调试产物。示例坐标系供离线复现，接真实机械臂时使用自己的手眼标定和采集位姿。
+
+### 无 GPU 时验证接口
+
+在有 Python 3.11 的机器上可以先运行 API 测试：
+
+```bash
+./scripts/install.sh --cpu
+.venvs/cpu/bin/python -m unittest discover -s tests -p 'test_api.py'
+```
+
+安装完整环境后，可运行 `./scripts/check.sh` 检查全部测试，或运行原有四物体模拟。模拟使用合成感知和位姿，验证 API、投影、大小排序与打包。真实模型验证使用上一节的 GPU 命令。
+
+```bash
+PYTHONPATH=src .venvs/sam3d/bin/python scripts/verify_dual_dropper.py --destination runs/verification/simulated
+```
+
+### 检查与原版的对应关系
+
+正式解算的源码、算法参数、启动脚本和已纳入仓库的第三方源码均与 `ddac17d` 一致。下列命令可自行核对，退出码为 0 表示所列路径没有差异。
+
+```bash
+git diff --exit-code ddac17d HEAD -- src configs third_party pyproject.toml .env.example \
+  scripts/start_api.sh scripts/run_demo.sh scripts/restart_api.sh scripts/restart_api.py \
+  scripts/verify_experiment.sh scripts/verify_experiment.py \
+  scripts/replay_postprocessing.py scripts/verify_dual_dropper.py
+```
+
+在同一张 RTX 4090 D 上，用同一套环境、权重和这个 RGB-D 示例，依次跑了 `ddac17d` 和发布版。两次四物体解算和 ZIP 校验均通过，四张物体掩膜和五张操作区掩膜逐像素一致，大小滴管排序一致。两次输出的物体原点相差 0.54–2.28 mm，操作区域点云质心相差 0.44–2.15 mm。复现时以流程、输出契约和这些实测对照为依据。GPU 推理和几何求解的数值会随运行波动。
 
 ## 运行完整实验
 
@@ -43,7 +96,7 @@
   --world-ee /path/to/capture/T_world_ee.json \
   --calibration configs/calibration.local.json \
   --capture-id capture_001 \
-  --gpu 6 \
+  --gpu 0 \
   --output-dir runs/capture_001
 ```
 
@@ -55,13 +108,15 @@
 
 ## API
 
-将 `.env.example` 复制为 `.env.local`，设置自己的 Token 和已确认的标定路径，然后运行：
+将 `.env.example` 复制为 `.env.local`，设置自己的 Token、已确认的标定路径和 GPU 编号，然后运行：
 
 ```bash
 ./scripts/start_api.sh
 ```
 
-默认监听 `127.0.0.1:8000`。保留 `/v1/complex-demo/jobs` 的上传、状态、结果、下载及人工部位恢复接口，支持现有三物体客户端。请求使用 `Authorization: Bearer <token>`。
+默认监听 `127.0.0.1:8000`。单卡机器在 `.env.local` 设置 `LAG_FORCE_GPU=0`。保留 `/v1/complex-demo/jobs` 的上传、状态、结果、下载及人工部位恢复接口，支持现有三物体客户端。请求使用 `Authorization: Bearer <token>`。
+
+本地客户端向 `POST /v1/complex-demo/jobs` 发送 multipart 文件字段 `rgb`、`depth`、`camera` 和 `world_ee`，分别对应 RGB、深度 PNG、相机内参和拍摄时的法兰位姿。用提交返回的 `job_id` 查询 `GET /v1/complex-demo/jobs/<job_id>`，完成后读取 `/result` 或下载 `/bundle?scope=all`。
 
 双滴瓶沿用同一接口和四个文件字段；由以下两个表单 JSON 字段选择四物体解算：
 
@@ -110,20 +165,13 @@ JSON 数组/对象需作为表单字段的 JSON 字符串发送，`minimum_dropp
 ```bash
 ./scripts/verify_experiment.sh --source /path/to/saved_job \
   --destination /path/to/new_verification \
-  --calibration configs/calibration.local.json --gpu 6 \
+  --calibration configs/calibration.local.json --gpu 0 \
   --table-plane-reference examples/table_plane_reference.json --download-all
 ```
 
-`scripts/replay_postprocessing.py --reconstruct --gpu 6 --table-plane-reference examples/table_plane_reference.json` 可复用保存的实例、部位及生成网格，重新运行真实位姿初始化/优化；省略 `--reconstruct` 仍只做后处理，不能更换初始化参考。验收范围和四物体真实采集的投影失败记录见 [验收说明](docs/validation.md)。
+`scripts/replay_postprocessing.py --reconstruct --gpu 0 --table-plane-reference examples/table_plane_reference.json` 可复用保存的实例、部位及生成网格，重新运行真实位姿初始化/优化；省略 `--reconstruct` 仍只做后处理，不能更换初始化参考。验收范围和四物体真实采集的投影失败记录见 [验收说明](docs/validation.md)。
 
-无需图片、权重或 GPU 的四物体接口模拟验收：
-
-```bash
-PYTHONPATH=src .venvs/sam3d/bin/python scripts/verify_dual_dropper.py \
-  --destination /tmp/dual_dropper_demo
-```
-
-输出包含 `result.json`、`all_bundle.zip` 和 `verification.json`。模拟只替换神经网络和位姿求解，实际运行请求校验、实例编排、投影、米制导出、大小排序、结果校验与 ZIP 下载；不能代替真实双滴瓶的感知精度验证。测试集还覆盖反向大小、左右交换、透视造成像素框大小反转、scale 反序、错误与旧请求兼容。
+四物体接口模拟见[无 GPU 时验证接口](#无-gpu-时验证接口)。输出包含 `result.json`、`all_bundle.zip` 和 `verification.json`。测试还覆盖左右交换、透视造成像素框大小反转、scale 反序、错误与旧请求兼容。
 
 ## 验证完整解算
 
@@ -134,7 +182,7 @@ PYTHONPATH=src .venvs/sam3d/bin/python scripts/verify_dual_dropper.py \
   --source /path/to/previous_job \
   --destination runs/verification/new_capture \
   --calibration configs/calibration.local.json \
-  --gpu 6
+  --gpu 0
 ```
 
 验证器沿用源任务的三/四物体请求，禁用缓存 mesh 和人工点，检查对应生成模型、非空世界坐标点、变换矩阵、代码加载位置，以及 ZIP 中每个文件的哈希。结果保存在 `verification.json`，`passed: true` 表示该次完整验证通过。

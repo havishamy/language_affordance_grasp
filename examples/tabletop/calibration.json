@@ -1,0 +1,34 @@
+{
+  "status": "confirmed_example",
+  "units": "meters",
+  "ee_frame": "tool0",
+  "world_frame": "demo",
+  "camera_coordinate_convention": "opencv_optical_x_right_y_down_z_forward",
+  "note": "Synthetic transform defining a demonstration coordinate frame. No physical camera-to-robot calibration.",
+  "T_world_cam": [
+    [
+      1,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      -0.848048096156426,
+      0.5299192642332049,
+      0
+    ],
+    [
+      0,
+      -0.5299192642332049,
+      -0.848048096156426,
+      0.355
+    ],
+    [
+      0,
+      0,
+      0,
+      1
+    ]
+  ]
+}
