@@ -7,4 +7,4 @@ accelerate==1.12.0
 numpy==1.26.4
 Pillow==11.3.0
 opencv-python==4.9.0.80
-trimesh
+trimesh==4.10.0
