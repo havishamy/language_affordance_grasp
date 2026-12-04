@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 import numpy as np
 from PIL import Image
@@ -11,6 +12,7 @@ from PIL import Image
 from language_affordance_grasp.pipeline.perception import (
     DESCRIPTIONS,
     OBJECTS,
+    Perception,
     coordinates,
     distinct_instances,
     object_grounding_prompt,
@@ -110,3 +112,146 @@ class QwenResponseTests(unittest.TestCase):
                     (root / "00_segmentation/instance_validation.json").read_text()
                 )["valid"]
             )
+
+
+class TargetedBulbRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.runner = Perception.__new__(Perception)
+        self.runner.root = self.root
+        self.runner.rgb = Image.new("RGB", (150, 110))
+        self.runner.array = np.asarray(self.runner.rgb)
+        self.runner.dual = True
+        self.runner.part_ids = (
+            ("wide_mouth_bottle", "stopper"),
+            ("wide_mouth_bottle", "body_grasp"),
+            ("beaker", "mouth"),
+            ("dropper_a", "bulb"),
+            ("dropper_b", "bulb"),
+        )
+        self.masks = {
+            "wide_mouth_bottle": self.mask(33, 80, 8, 26),
+            "beaker": self.mask(32, 80, 35, 61),
+            "dropper_a": self.mask(50, 90, 73, 88),
+            "dropper_b": self.mask(45, 88, 108, 129),
+        }
+        self.cap = self.mask(31, 50, 77, 83)
+        self.initial = self.masks["dropper_a"].copy()
+        self.candidate = self.initial | self.cap
+        self.original_qwen = {
+            "bbox_xyxy": [72, 49, 89, 91],
+            "point_uv": [80, 75],
+            "negative_points_uv": [[117, 75]],
+        }
+        self.detection_path = self.root / "00_segmentation/dropper_a/detections.json"
+        self.detection_path.parent.mkdir(parents=True)
+        self.detection_path.write_text(
+            json.dumps(
+                {
+                    "qwen": self.original_qwen,
+                    "detections": [{"bbox_xyxy": [73, 50, 88, 90], "confidence": 0.9}],
+                }
+            )
+        )
+        self.runner.save_object_mask(
+            self.detection_path.parent, "dropper_a", self.initial
+        )
+        self.runner.segment = Mock(return_value=(self.candidate, 0.92))
+        self.failing = ("dropper_a", "bulb")
+        self.runner.predict_part = Mock(side_effect=self.predict_part)
+
+    @staticmethod
+    def mask(y1, y2, x1, x2):
+        mask = np.zeros((110, 150), dtype=bool)
+        mask[y1:y2, x1:x2] = True
+        return mask
+
+    def predict_part(self, obj, region, mask, directory):
+        directory.mkdir(parents=True, exist_ok=True)
+        if (obj, region) == self.failing and directory.name != "recovery":
+            raise ContractError(
+                "affordance_validation",
+                "QWEN_SAM_PART_NOT_FOUND",
+                "Part mask is empty or outside its object instance",
+                obj,
+                region,
+            )
+        if obj == "dropper_a" and directory.name == "recovery":
+            return mask & self.cap, {}
+        if region == "stopper":
+            return mask & self.mask(33, 39, 8, 26), {}
+        if region == "body_grasp":
+            return mask & self.mask(57, 65, 8, 26), {}
+        return mask.copy(), {}
+
+    def test_recovers_only_failed_dropper_and_updates_the_exported_instance(self):
+        self.runner.parts(self.masks)
+        self.runner.segment.assert_called_once()
+        _, expanded = self.runner.segment.call_args.args
+        self.assertEqual(expanded["bbox_xyxy"], [67, 30, 94, 93])
+        self.assertEqual(expanded["point_uv"], self.original_qwen["point_uv"])
+        self.assertEqual(
+            expanded["negative_points_uv"], self.original_qwen["negative_points_uv"]
+        )
+        np.testing.assert_array_equal(self.masks["dropper_a"], self.candidate)
+        artifact = np.asarray(Image.open(self.detection_path.parent / "mask.png")) > 0
+        np.testing.assert_array_equal(artifact, self.candidate)
+        detections = json.loads(self.detection_path.read_text())
+        self.assertEqual(detections["qwen"], self.original_qwen)
+        self.assertEqual(detections["detections"][0]["bbox_xyxy"], [73, 31, 88, 90])
+        self.assertEqual(
+            [call.args[:2] for call in self.runner.predict_part.call_args_list],
+            [
+                *self.runner.part_ids[:-1],
+                ("dropper_a", "bulb"),
+                ("dropper_b", "bulb"),
+            ],
+        )
+        part_dir = self.root / "01_affordance/dropper_a/bulb"
+        np.testing.assert_array_equal(
+            np.load(part_dir / "affordance_heatmap.npy") > 0, self.cap
+        )
+        self.assertTrue(
+            json.loads((part_dir / "recovery/verification.json").read_text())[
+                "accepted"
+            ]
+        )
+
+    def test_rejects_expansion_into_a_neighbor(self):
+        self.candidate |= self.mask(45, 54, 108, 118)
+        with self.assertRaises(ContractError) as exc:
+            self.runner.parts(self.masks)
+        self.assertEqual(exc.exception.payload["object"], "dropper_a")
+        self.assertEqual(exc.exception.payload["code"], "QWEN_SAM_PART_NOT_FOUND")
+        np.testing.assert_array_equal(self.masks["dropper_a"], self.initial)
+        report = self.root / "01_affordance/dropper_a/bulb/recovery/verification.json"
+        data = json.loads(report.read_text())
+        self.assertFalse(data["accepted"])
+        self.assertGreater(data["added_peer_overlap_fraction"], 0.025)
+
+    def test_successful_predictions_and_other_part_failures_do_not_expand(self):
+        self.failing = None
+        self.runner.parts(self.masks)
+        self.runner.segment.assert_not_called()
+        self.failing = ("beaker", "mouth")
+        with self.assertRaises(ContractError) as exc:
+            self.runner.parts(self.masks)
+        self.assertEqual(exc.exception.payload["object"], "beaker")
+        self.runner.segment.assert_not_called()
+
+    def test_rejects_two_bulbs_that_overlap_after_recovery(self):
+        shared = self.cap & self.mask(31, 33, 77, 83)
+        self.masks["dropper_b"] |= shared
+
+        def duplicate(obj, region, mask, directory):
+            if (obj, region) == ("dropper_b", "bulb"):
+                directory.mkdir(parents=True, exist_ok=True)
+                return shared, {}
+            return self.predict_part(obj, region, mask, directory)
+
+        self.runner.predict_part.side_effect = duplicate
+        with self.assertRaises(ContractError) as exc:
+            self.runner.parts(self.masks)
+        self.assertEqual(exc.exception.payload["code"], "DUPLICATE_DROPPER_BULB_MASKS")

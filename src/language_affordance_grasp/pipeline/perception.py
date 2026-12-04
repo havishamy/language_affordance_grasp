@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -244,6 +245,12 @@ class Perception:
         overlay[mask] = (overlay[mask] * 0.5 + np.asarray(color) * 0.5).astype(np.uint8)
         Image.fromarray(overlay).save(path)
 
+    def save_object_mask(self, directory, obj, mask):
+        image = Image.fromarray(mask.astype(np.uint8) * 255)
+        image.save(directory / "mask.png")
+        image.save(directory / "mask_prob.png")
+        self.save_overlay(directory / "overlay.png", mask, OBJECT_COLORS[obj])
+
     def objects(self):
         self.stage = "object_grounding"
         descriptions = {
@@ -290,17 +297,7 @@ class Perception:
                     masks[obj] = mask
                     directory = self.root / "00_segmentation" / obj
                     directory.mkdir(parents=True, exist_ok=True)
-                    Image.fromarray(mask.astype(np.uint8) * 255).save(
-                        directory / "mask.png"
-                    )
-                    Image.fromarray(mask.astype(np.uint8) * 255).save(
-                        directory / "mask_prob.png"
-                    )
-                    self.save_overlay(
-                        directory / "overlay.png",
-                        mask,
-                        OBJECT_COLORS[obj],
-                    )
+                    self.save_object_mask(directory, obj, mask)
                     write_json(
                         directory / "detections.json",
                         {
@@ -348,59 +345,175 @@ class Perception:
             "object_segmentation", "QWEN_SAM_INVALID_INSTANCES", str(last)
         )
 
+    def predict_part(self, obj, region, mask, directory):
+        self.stage, self.obj, self.region = "affordance_grounding", obj, region
+        x1, y1, x2, y2 = mask_bbox(mask)
+        px, py = max(16, round((x2 - x1) * 0.15)), max(16, round((y2 - y1) * 0.15))
+        box = [
+            max(0, x1 - px),
+            max(0, y1 - py),
+            min(self.rgb.width, x2 + px),
+            min(self.rgb.height, y2 + py),
+        ]
+        crop = self.rgb.crop(box)
+        directory.mkdir(parents=True, exist_ok=True)
+        crop.save(directory / "model_input.png")
+        instruction = getattr(self.args, region + "_instruction")
+        prompt = (
+            f"请在当前器皿图像中定位这个部位：{DESCRIPTIONS[region]}\n用户任务：{instruction}\n"
+            '仅输出JSON：{"found":true,"bbox_2d":[x1,y1,x2,y2],"point_2d":[x,y],"negative_points_2d":[[x,y],[x,y]]}。'
+            "坐标相对于当前裁剪图，0..1000归一化，顺序x、y。框紧贴目标部位，前景点在可见材料上，排除点最多两个。"
+            '这里只定位部位，无需判断机器人能否执行动作。如果部位不可见，返回{"found":false}。'
+        )
+        last = None
+        for attempt in range(1, 3):
+            try:
+                parsed, repaired = self.query(crop, prompt, directory / "qwen", attempt)
+                prediction = coordinates(parsed, crop.size)
+                self.stage = "affordance_segmentation"
+                local, score = self.segment(crop, prediction)
+                full = np.zeros(mask.shape, dtype=bool)
+                full[box[1] : box[3], box[0] : box[2]] = local
+                full &= mask
+                if int(full.sum()) < 5:
+                    raise ValueError(
+                        "Part mask is empty or outside its object instance"
+                    )
+                break
+            except (KeyError, TypeError, ValueError) as exc:
+                last = exc
+                self.stage = "affordance_grounding"
+                prompt += f"\n请重新观察可见部位。上一轮输出不可用：{exc}。"
+        else:
+            raise ContractError(
+                "affordance_validation",
+                "QWEN_SAM_PART_NOT_FOUND",
+                str(last),
+                obj,
+                region,
+            )
+        ys, xs = np.where(full)
+        metadata = {
+            "source": "qwen_sam",
+            "object": obj,
+            "instance_id": obj,
+            "object_class": object_class(obj),
+            "region": region,
+            "qwen_model": self.args.model,
+            "quantization": self.args.quantization,
+            "sam_checkpoint": self.args.sam_checkpoint,
+            "crop_bbox_xyxy": box,
+            "qwen_coordinates_in_crop": prediction,
+            "schema_normalized": repaired or prediction["coordinate_schema_normalized"],
+            "center_uv": [float(xs.mean()), float(ys.mean())],
+            "area_px": int(full.sum()),
+            "sam_mask_quality_uncalibrated": score,
+            "valid": True,
+            "validation_bypassed": False,
+            "validation": "nonempty finite mask constrained to its object instance; not a calibrated accuracy estimate",
+            "heatmap_path": str(
+                self.root / "01_affordance" / obj / region / "affordance_heatmap.npy"
+            ),
+            "instruction": instruction,
+        }
+        return full, metadata
+
+    def recover_dropper_bulb(self, obj, masks, directory, original_error):
+        object_dir = self.root / "00_segmentation" / obj
+        detections = json.loads((object_dir / "detections.json").read_text())
+        old = masks[obj]
+        x1, y1, x2, y2 = mask_bbox(old)
+        height = y2 - y1
+        padding = max(6, round(0.22 * (x2 - x1)))
+        extension = max(20, math.ceil(0.5 * height))
+        expanded_box = [
+            max(0, x1 - padding),
+            max(0, y1 - extension),
+            min(self.rgb.width, x2 + padding),
+            min(self.rgb.height, y2 + 3),
+        ]
+        work = directory / "recovery"
+        report = work / "verification.json"
+        audit = {
+            "accepted": False,
+            "original_error": str(original_error),
+            "original_mask_bbox_xyxy": [x1, y1, x2, y2],
+            "expanded_bbox_xyxy": expanded_box,
+        }
+        self.stage = "dropper_bulb_recovery"
+        try:
+            candidate, score = self.segment(
+                self.rgb, {**detections["qwen"], "bbox_xyxy": expanded_box}
+            )
+            bbox = mask_bbox(candidate)
+            old_area = int(old.sum())
+            coverage = int((old & candidate).sum()) / old_area
+            rise = y1 - bbox[1]
+            area_ratio = int(candidate.sum()) / old_area
+            added_peer_overlap = max(
+                (
+                    (int((candidate & peer).sum()) - int((old & peer).sum()))
+                    / max(1, int(peer.sum()))
+                    for name, peer in masks.items()
+                    if name != obj
+                ),
+                default=0.0,
+            )
+            audit.update(
+                candidate_bbox_xyxy=bbox,
+                rise_px=rise,
+                old_mask_coverage=coverage,
+                area_ratio=area_ratio,
+                added_peer_overlap_fraction=added_peer_overlap,
+            )
+            if not (
+                rise >= max(8, round(0.05 * height))
+                and coverage >= 0.97
+                and 1.0 < area_ratio <= 1.65
+                and added_peer_overlap <= 0.025
+            ):
+                raise ValueError(
+                    "Expanded mask failed body or neighboring-instance checks"
+                )
+            instances = distinct_instances({**masks, obj: candidate})
+            if not instances["valid"]:
+                raise ValueError("Expanded mask would invalidate the object instances")
+            full, metadata = self.predict_part(obj, "bulb", candidate, work)
+        except (ContractError, ValueError) as exc:
+            audit["reason"] = str(exc)
+            write_json(report, audit)
+            raise original_error from exc
+
+        self.save_object_mask(object_dir, obj, candidate)
+        detections["detections"][0].update(bbox_xyxy=bbox, confidence=score)
+        detections["dropper_bulb_recovery"] = str(report)
+        write_json(object_dir / "detections.json", detections)
+        write_json(
+            self.root / "00_segmentation" / "instance_validation.json", instances
+        )
+        masks[obj] = candidate
+        audit["accepted"] = True
+        write_json(report, audit)
+        metadata["dropper_bulb_recovery"] = str(report)
+        metadata["model_input_path"] = str(work / "model_input.png")
+        return full, metadata
+
     def parts(self, masks):
         generated = {}
+        recovered_bulb = False
         for obj, region in self.part_ids:
-            self.stage, self.obj, self.region = "affordance_grounding", obj, region
-            mask = masks[obj]
-            x1, y1, x2, y2 = mask_bbox(mask)
-            px, py = max(16, round((x2 - x1) * 0.15)), max(16, round((y2 - y1) * 0.15))
-            box = [
-                max(0, x1 - px),
-                max(0, y1 - py),
-                min(self.rgb.width, x2 + px),
-                min(self.rgb.height, y2 + py),
-            ]
-            crop = self.rgb.crop(box)
             directory = self.root / "01_affordance" / obj / region
-            directory.mkdir(parents=True, exist_ok=True)
-            crop.save(directory / "model_input.png")
-            instruction = getattr(self.args, region + "_instruction")
-            prompt = (
-                f"请在当前器皿图像中定位这个部位：{DESCRIPTIONS[region]}\n用户任务：{instruction}\n"
-                '仅输出JSON：{"found":true,"bbox_2d":[x1,y1,x2,y2],"point_2d":[x,y],"negative_points_2d":[[x,y],[x,y]]}。'
-                "坐标相对于当前裁剪图，0..1000归一化，顺序x、y。框紧贴目标部位，前景点在可见材料上，排除点最多两个。"
-                '这里只定位部位，无需判断机器人能否执行动作。如果部位不可见，返回{"found":false}。'
-            )
-            last = None
-            for attempt in range(1, 3):
-                try:
-                    parsed, repaired = self.query(
-                        crop, prompt, directory / "qwen", attempt
-                    )
-                    prediction = coordinates(parsed, crop.size)
-                    self.stage = "affordance_segmentation"
-                    local, score = self.segment(crop, prediction)
-                    full = np.zeros(mask.shape, dtype=bool)
-                    full[box[1] : box[3], box[0] : box[2]] = local
-                    full &= mask
-                    if int(full.sum()) < 5:
-                        raise ValueError(
-                            "Part mask is empty or outside its object instance"
-                        )
-                    break
-                except (KeyError, TypeError, ValueError) as exc:
-                    last = exc
-                    self.stage = "affordance_grounding"
-                    prompt += f"\n请重新观察可见部位。上一轮输出不可用：{exc}。"
-            else:
-                raise ContractError(
-                    "affordance_validation",
-                    "QWEN_SAM_PART_NOT_FOUND",
-                    str(last),
-                    obj,
-                    region,
-                )
+            try:
+                full, metadata = self.predict_part(obj, region, masks[obj], directory)
+            except ContractError as exc:
+                if (
+                    exc.payload["code"] != "QWEN_SAM_PART_NOT_FOUND"
+                    or region != "bulb"
+                    or object_class(obj) != "dropper"
+                ):
+                    raise
+                full, metadata = self.recover_dropper_bulb(obj, masks, directory, exc)
+                recovered_bulb = True
             generated[obj, region] = full
             heatmap = full.astype(np.float32)
             np.save(directory / "affordance_heatmap.npy", heatmap)
@@ -413,31 +526,19 @@ class Perception:
                 full,
                 REGION_COLORS[obj, region],
             )
-            ys, xs = np.where(full)
-            metadata = {
-                "source": "qwen_sam",
-                "object": obj,
-                "instance_id": obj,
-                "object_class": object_class(obj),
-                "region": region,
-                "qwen_model": self.args.model,
-                "quantization": self.args.quantization,
-                "sam_checkpoint": self.args.sam_checkpoint,
-                "crop_bbox_xyxy": box,
-                "qwen_coordinates_in_crop": prediction,
-                "schema_normalized": repaired
-                or prediction["coordinate_schema_normalized"],
-                "center_uv": [float(xs.mean()), float(ys.mean())],
-                "area_px": int(full.sum()),
-                "sam_mask_quality_uncalibrated": score,
-                "valid": True,
-                "validation_bypassed": False,
-                "validation": "nonempty finite mask constrained to its object instance; not a calibrated accuracy estimate",
-                "heatmap_path": str(directory / "affordance_heatmap.npy"),
-                "instruction": instruction,
-            }
             write_json(directory / "affordance_metadata.json", metadata)
             write_json(directory / "quality_metrics.json", metadata)
+        if recovered_bulb and self.dual:
+            a = generated["dropper_a", "bulb"]
+            b = generated["dropper_b", "bulb"]
+            overlap = int((a & b).sum()) / min(int(a.sum()), int(b.sum()))
+            if overlap > 0.20:
+                raise ContractError(
+                    "affordance_validation",
+                    "DUPLICATE_DROPPER_BULB_MASKS",
+                    f"Dropper bulb masks overlap after recovery: {overlap:.3f}",
+                    region="bulb",
+                )
         first, second = (
             generated["wide_mouth_bottle", "stopper"],
             generated["wide_mouth_bottle", "body_grasp"],

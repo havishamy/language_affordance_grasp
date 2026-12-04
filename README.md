@@ -71,18 +71,22 @@ cd lag-repro
 PYTHONPATH=src .venvs/sam3d/bin/python scripts/verify_dual_dropper.py --destination runs/verification/simulated
 ```
 
+### 滴瓶胶头的定向补救
+
+正常路径先用 Qwen 定位，再用 SAM2 分割。某支滴瓶的胶头定位和分割连续两次未通过校验时，只对该瓶的整瓶框向上扩一次。补救使用原来的前景点和负点重跑 SAM2，然后重新裁图给 Qwen 定位胶头。扩框需要保留原瓶身并限制新增的邻瓶重叠。恢复后仍检查两个胶头掩膜是否重复。每次补救的判断和结果记录在 `output/01_affordance/<滴瓶ID>/bulb/recovery/verification.json`。
+
 ### 检查与原版的对应关系
 
-正式解算的源码、算法参数、启动脚本和已纳入仓库的第三方源码均与 `ddac17d` 一致。下列命令可自行核对，退出码为 0 表示所列路径没有差异。
+初始发布提交 `4c53b89` 的解算源码、算法参数、启动脚本和仓库内的第三方源码与 `ddac17d` 一致。下列命令可以核对初始发布版本。
 
 ```bash
-git diff --exit-code ddac17d HEAD -- src configs third_party pyproject.toml .env.example \
+git diff --exit-code ddac17d 4c53b89 -- src configs third_party pyproject.toml .env.example \
   scripts/start_api.sh scripts/run_demo.sh scripts/restart_api.sh scripts/restart_api.py \
   scripts/verify_experiment.sh scripts/verify_experiment.py \
   scripts/replay_postprocessing.py scripts/verify_dual_dropper.py
 ```
 
-在同一张 RTX 4090 D 上，用同一套环境、权重和这个 RGB-D 示例，依次跑了 `ddac17d` 和发布版。两次四物体解算和 ZIP 校验均通过，四张物体掩膜和五张操作区掩膜逐像素一致，大小滴管排序一致。两次输出的物体原点相差 0.54–2.28 mm，操作区域点云质心相差 0.44–2.15 mm。复现时以流程、输出契约和这些实测对照为依据。GPU 推理和几何求解的数值会随运行波动。
+在同一张 RTX 4090 D 上，用同一套环境、权重和这个 RGB-D 示例，依次跑了 `ddac17d` 和初始发布版 `4c53b89`。两次四物体解算和 ZIP 校验均通过，四张物体掩膜和五张操作区掩膜逐像素一致，大小滴管排序一致。两次输出的物体原点相差 0.54–2.28 mm，操作区域点云质心相差 0.44–2.15 mm。GPU 推理和几何求解的数值会随运行波动。
 
 ## 运行完整实验
 
