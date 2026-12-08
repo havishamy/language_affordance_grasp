@@ -41,9 +41,10 @@ PARTS = (
     ("beaker", "mouth"),
     ("dropper", "bulb"),
 )
-OBJECT_PROMPT_VERSION = "appearance_positive_v2"
+OBJECT_PROMPT_VERSION = "appearance_positive_v3"
+DUAL_OBJECT_PROMPT_VERSION = "dual_instance_size_v3"
 DESCRIPTIONS = {
-    "wide_mouth_bottle": "顶部有白色圆形硬质平盖的小玻璃瓶。",
+    "wide_mouth_bottle": "顶部有白色橡胶塞的小玻璃广口瓶，塞顶呈白色圆形平面。",
     "beaker": "顶部敞口、无盖的玻璃烧杯。",
     "dropper": "顶部有红色长条橡胶胶头的大玻璃瓶。",
     "stopper": "玻璃瓶顶部的瓶塞或瓶盖可见区域，排除下方玻璃瓶颈和瓶身。",
@@ -63,7 +64,7 @@ def object_grounding_prompt(descriptions, objects=OBJECTS):
                 for name in objects
             )
             + "\ndropper_a和dropper_b必须是两个不同的完整胶头滴瓶，各自包含胶头、瓶颈、瓶身和瓶底。"
-            "a/b只是中性实例ID，任意分配后保持独立；不要判断大小角色，不要使用颜色、位置或标签推断用途。"
+            "a/b只是中性实例ID，任意分配后保持独立；不要判断大小角色，不要根据瓶身颜色、液体颜色、位置或标签推断用途。"
             "不得把同一瓶子重复输出，也不要把一个瓶子的胶头和瓶身分成两个实例。"
             "JSON顶层键必须是wide_mouth_bottle、beaker、dropper_a、dropper_b。"
             '每个键的值格式为{"found":true,"bbox_2d":[x1,y1,x2,y2],'
@@ -259,9 +260,8 @@ class Perception:
         }
         if self.dual:
             descriptions.update(
-                wide_mouth_bottle="带瓶塞或瓶盖、瓶口较宽的玻璃瓶，与顶部带长胶头的滴瓶不同。",
-                dropper_a="顶部有橡胶胶头的完整玻璃滴瓶，两个不同实例中的一个。",
-                dropper_b="顶部有橡胶胶头的完整玻璃滴瓶，必须与dropper_a为不同实例。",
+                dropper_a="顶部有红色橡胶胶头的完整玻璃滴瓶，两个不同实例中的一个。",
+                dropper_b="顶部有红色橡胶胶头的完整玻璃滴瓶，必须与dropper_a为不同实例。",
             )
         prompt = object_grounding_prompt(descriptions, self.instance_ids)
         last = None
@@ -305,7 +305,7 @@ class Perception:
                             "object": obj,
                             "instance_id": obj,
                             "object_class": object_class(obj),
-                            "object_prompt_version": "dual_instance_size_v1"
+                            "object_prompt_version": DUAL_OBJECT_PROMPT_VERSION
                             if self.dual
                             else OBJECT_PROMPT_VERSION,
                             "object_description": descriptions[obj],
@@ -359,8 +359,13 @@ class Perception:
         directory.mkdir(parents=True, exist_ok=True)
         crop.save(directory / "model_input.png")
         instruction = getattr(self.args, region + "_instruction")
+        description = (
+            "滴瓶或滴管顶部的红色橡胶胶头，排除下方玻璃瓶颈与瓶身。"
+            if self.dual and region == "bulb"
+            else DESCRIPTIONS[region]
+        )
         prompt = (
-            f"请在当前器皿图像中定位这个部位：{DESCRIPTIONS[region]}\n用户任务：{instruction}\n"
+            f"请在当前器皿图像中定位这个部位：{description}\n用户任务：{instruction}\n"
             '仅输出JSON：{"found":true,"bbox_2d":[x1,y1,x2,y2],"point_2d":[x,y],"negative_points_2d":[[x,y],[x,y]]}。'
             "坐标相对于当前裁剪图，0..1000归一化，顺序x、y。框紧贴目标部位，前景点在可见材料上，排除点最多两个。"
             '这里只定位部位，无需判断机器人能否执行动作。如果部位不可见，返回{"found":false}。'
@@ -570,7 +575,7 @@ class Perception:
             self.root / "perception.json",
             {
                 "backend": "qwen_sam",
-                "object_prompt_version": "dual_instance_size_v1"
+                "object_prompt_version": DUAL_OBJECT_PROMPT_VERSION
                 if self.dual
                 else OBJECT_PROMPT_VERSION,
                 "requested_objects": self.instance_ids,
@@ -633,7 +638,9 @@ def main():
             {
                 "backend": "qwen_sam",
                 "complete": False,
-                "object_prompt_version": OBJECT_PROMPT_VERSION,
+                "object_prompt_version": DUAL_OBJECT_PROMPT_VERSION
+                if json.loads(args.requested_objects_json) == DUAL_OBJECTS
+                else OBJECT_PROMPT_VERSION,
                 "qwen_model": args.model,
                 "quantization": args.quantization,
                 "sam_checkpoint": args.sam_checkpoint,

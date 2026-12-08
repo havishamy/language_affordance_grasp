@@ -3,12 +3,14 @@
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
 import numpy as np
 from PIL import Image
 
+from language_affordance_grasp.instances import DUAL_OBJECTS, SINGLE_OBJECTS
 from language_affordance_grasp.pipeline.perception import (
     DESCRIPTIONS,
     OBJECTS,
@@ -35,6 +37,46 @@ class QwenResponseTests(unittest.TestCase):
         self.assertNotIn("白色", prompt)
         self.assertIn("dropper：" + DESCRIPTIONS["dropper"], prompt)
         self.assertIn("bbox必须包含从顶部附件到底部的完整器皿", prompt)
+
+    def test_object_grounding_uses_the_same_bottle_description_in_both_workflows(self):
+        default_description = DESCRIPTIONS["wide_mouth_bottle"]
+        self.assertIn("白色橡胶塞", default_description)
+        for objects in (SINGLE_OBJECTS, DUAL_OBJECTS):
+            for description in (
+                default_description,
+                "顶部带黑色橡胶塞的玻璃广口瓶。",
+            ):
+                with self.subTest(objects=objects, description=description):
+                    runner = Perception.__new__(Perception)
+                    runner.instance_ids = objects
+                    runner.dual = objects == DUAL_OBJECTS
+                    runner.args = SimpleNamespace(
+                        wide_mouth_bottle_description=description,
+                        beaker_description=DESCRIPTIONS["beaker"],
+                        dropper_description=DESCRIPTIONS["dropper"],
+                    )
+                    runner.rgb = Image.new("RGB", (64, 64))
+                    runner.root = Path("unused")
+                    runner.query = Mock(
+                        side_effect=RuntimeError("stop before inference")
+                    )
+
+                    with self.assertRaisesRegex(RuntimeError, "stop before inference"):
+                        runner.objects()
+
+                    prompt = runner.query.call_args.args[1]
+                    bottle_line = next(
+                        line
+                        for line in prompt.splitlines()
+                        if line.startswith("wide_mouth_bottle")
+                    )
+                    self.assertEqual(bottle_line.split("：", 1)[1], description)
+                    if runner.dual:
+                        for dropper in ("dropper_a", "dropper_b"):
+                            self.assertIn(
+                                f"{dropper}（类别dropper）：顶部有红色橡胶胶头",
+                                prompt,
+                            )
 
     def test_observed_missing_outer_list_keeps_coordinates(self):
         raw = '{"found":true,"bbox_2d":[410,93,875,445],"point_2d":[638,238],"negative_points_2d":[410,410],[783,410]}'
